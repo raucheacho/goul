@@ -1,0 +1,37 @@
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+
+group = 'expo.modules.goulaudio'
+version = '1.1.0'
+
+android {
+  namespace "expo.modules.goulaudio"
+  compileSdk rootProject.ext.compileSdkVersion
+
+  defaultConfig {
+    minSdk rootProject.ext.minSdkVersion
+    targetSdk rootProject.ext.targetSdkVersion
+    consumerProguardFiles 'proguard-rules.pro'
+  }
+
+  // libgoul-audio.so is the core built by this repository for the same version:
+  // the release workflow copies it into src/main/jniLibs before publishing.
+  // No CMake, no NDK plugin. Locally: ./scripts/copy-binaries.sh after
+  // `make -C core android`.
+  sourceSets {
+    main {
+      jniLibs.srcDirs = ['src/main/jniLibs']
+    }
+  }
+
+  kotlinOptions { jvmTarget = "17" }
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+}
+
+dependencies {
+  implementation project(':expo-modules-core')
+  implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
+}

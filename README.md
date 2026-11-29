@@ -9,9 +9,10 @@ browser, Android and iOS. The realtime transport is
 [Konet](https://github.com/raucheacho/konet).
 
 ```
-core/                 the core: sources, tests, builds for all three targets
-packages/audio-web/   @raucheacho/goul-audio-web: the .wasm, the AudioWorklets, the JS API
-dist/                 (built) libgoul-audio.so, GoulAudioCore.xcframework
+core/                   the core: sources, tests, builds for all three targets
+packages/audio-web/     @raucheacho/goul-audio-web: the .wasm, the AudioWorklets, the JS API
+packages/audio-native/  @raucheacho/goul-audio-native: the push-to-talk engine for Expo (Kotlin, Swift)
+dist/                   (built) libgoul-audio.so, GoulAudioCore.xcframework
 ```
 
 ## Install
@@ -19,6 +20,7 @@ dist/                 (built) libgoul-audio.so, GoulAudioCore.xcframework
 | Platform | Get it from |
 |---|---|
 | Browser | `npm install @raucheacho/goul-audio-web` |
+| Expo app (push-to-talk engine + core) | `npm install @raucheacho/goul-audio-native` (Goul, Livro) |
 | Android | `goul-audio-android-vX.Y.Z.zip` on the [releases page](https://github.com/raucheacho/goul/releases) (`arm64-v8a`) |
 | iOS | `goul-audio-ios-vX.Y.Z.zip` on the [releases page](https://github.com/raucheacho/goul/releases) (device + simulator XCFramework) |
 
@@ -42,14 +44,17 @@ Requires Zig 0.17.1. Nothing built is committed.
 
 ## Release
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: the web package
-is published to npm, and the Android and iOS binaries are attached to the
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: the web and
+native packages are published to npm (the native one with the binaries of the
+same version inside), and the Android and iOS binaries are attached to the
 GitHub release with their checksums. Release notes come from
 `.github/RELEASE_NOTES.md`. Required secret: `NPM_TOKEN`.
 
 ## Rule
 
-A fix to the core is made here, never inside an app.
+A fix to the core or to the push-to-talk engine is made here, never inside an
+app. Phono keeps its own call engine (earpiece, CallKit, Telecom) on top of the
+same core.
 
 ## License
 

@@ -1,0 +1,32 @@
+{
+  "name": "@raucheacho/goul-audio-native",
+  "version": "1.1.0",
+  "description": "Goul's push-to-talk audio engine for Expo (Android, iOS): capture, playback, Bluetooth routing, pause during calls and music mode, around the shared Opus core.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raucheacho/goul.git",
+    "directory": "packages/audio-native"
+  },
+  "main": "index.ts",
+  "types": "index.ts",
+  "files": [
+    "index.ts",
+    "expo-module.config.json",
+    "android/build.gradle",
+    "android/proguard-rules.pro",
+    "android/src",
+    "ios/*.swift",
+    "ios/GoulAudio.podspec",
+    "ios/GoulAudioCore.xcframework"
+  ],
+  "scripts": {
+    "binaries": "./scripts/copy-binaries.sh",
+    "check": "./scripts/check-package.sh"
+  },
+  "peerDependencies": {
+    "expo": ">=55",
+    "expo-modules-core": "*",
+    "react-native": "*"
+  }
+}

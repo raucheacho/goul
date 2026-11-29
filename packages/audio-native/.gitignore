@@ -1,0 +1,5 @@
+# Le cœur construit : copié par scripts/copy-binaries.sh ou par la CI, jamais commité.
+android/src/main/jniLibs/
+ios/GoulAudioCore.xcframework/
+android/build/
+android/.gradle/

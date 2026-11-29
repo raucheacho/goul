@@ -1,7 +1,7 @@
 name: Release
 
-# Une étiquette vX.Y.Z publie la version : le paquet web sur npm, et les
-# binaires mobiles attachés à la version GitHub, avec leurs empreintes.
+# Une étiquette vX.Y.Z publie la version : les paquets web et natif sur npm, et
+# les binaires mobiles attachés à la version GitHub, avec leurs empreintes.
 on:
   push:
     tags:
@@ -94,9 +94,38 @@ jobs:
           name: ios
           path: goul-audio-ios-*.zip
 
+  publish-native:
+    name: Paquet natif sur npm
+    needs: [android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org/
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      # Le cœur de cette même version, là où le module l'attend.
+      - run: |
+          mkdir -p packages/audio-native/android/src/main/jniLibs
+          unzip -q goul-audio-android-${GITHUB_REF_NAME}.zip -d packages/audio-native/android/src/main/jniLibs
+          unzip -q goul-audio-ios-${GITHUB_REF_NAME}.zip -d packages/audio-native/ios
+      - working-directory: packages/audio-native
+        run: |
+          ./scripts/check-package.sh
+          npm version ${GITHUB_REF_NAME#v} --no-git-tag-version --allow-same-version
+          npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
   github-release:
     name: Version GitHub
-    needs: [android, ios, publish-web]
+    needs: [android, ios, publish-web, publish-native]
     runs-on: ubuntu-latest
     permissions:
       contents: write

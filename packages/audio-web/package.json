@@ -1,6 +1,6 @@
 {
   "name": "@raucheacho/goul-audio-web",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Goul's audio core for the browser: Opus, framing and jitter buffer in WebAssembly, plus the AudioWorklets that run it.",
   "license": "MIT",
   "type": "module",
