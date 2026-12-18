@@ -77,6 +77,10 @@ GitHub release with their checksums. Release notes come from
 A fix to the core or to the engine is made here, never inside an app, and no
 app keeps a copy of either. A fix to the core reaches calls and push-to-talk alike.
 
+## Documentation
+
+How it works and how to change it, in French: [`docs/`](docs/README.md).
+
 ## License
 
 MIT

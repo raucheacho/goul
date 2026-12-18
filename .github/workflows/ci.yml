@@ -27,7 +27,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      # Les 62 tests du cœur, sans appareil ni réseau.
+      # Les tests du cœur, sans appareil ni réseau.
       - run: zig build test --summary all
       # Le module tel que le navigateur le charge, et face au binaire en service.
       - run: zig build wasm

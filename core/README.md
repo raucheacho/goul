@@ -14,9 +14,9 @@ same code.
 ## Commands
 
     make test                   # everything below, on your machine
-    zig build test              # 62 core tests — no device, no network
+    zig build test              # 74 core tests — no device, no network
     zig build wasm              # web console -> zig-out/wasm/goul-audio.wasm
-    node --test js/             # 10 tests of the module as the browser loads it
+    node --test js/             # 11 tests of the module as the browser loads it
 
     # Android: a shared library, JNI bridge included (NDK 28.2 — 30 is not supported)
     zig build android -Dandroid-sysroot=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/sysroot
@@ -77,8 +77,9 @@ What a gap gets instead of silence:
 
 ## The ABI
 
-Fifteen functions (listed once, in `build.zig`), no structs, no callbacks —
-what every FFI can handle.
+Twenty-three functions (listed once, in `build.zig`), no structs, no
+callbacks — what every FFI can handle: sending, receiving one voice, mixing
+several, and the exchange buffers.
 
 The asymmetry between the two directions is deliberate: **encoding is
 synchronous** (the microphone knows when it has 20 ms), **decoding is
@@ -92,6 +93,7 @@ The jitter buffer decides when sound comes out.
 | `src/frame.zig` | the wire format — 4 bytes of stream id, 2 of sequence, then Opus |
 | `src/jitter.zig` | the jitter buffer, and the rule above |
 | `src/codec.zig` | Opus, thinly wrapped |
+| `src/mixer.zig` | several voices at once, mixed (group calls, live rooms) |
 | `src/abi.zig` | the C ABI |
 | `src/android.zig` | the JNI bridge — no CMake, no NDK plugin |
 | `src/opus_c.h`, `src/jni_c.h` | the C headers the build translates to Zig (Zig 0.17 has no `@cImport`) |

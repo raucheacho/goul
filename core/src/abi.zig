@@ -1,8 +1,8 @@
 //! L'ABI C : ce que Kotlin, Swift et JavaScript appellent réellement.
 //!
 //! Deliberately small and deliberately boring. Every platform binding is a
-//! place a bug can hide, so the surface they share is fifteen functions (the
-//! list lives in build.zig) and no structs — integers, pointers and lengths
+//! place a bug can hide, so the surface they share is twenty-three functions
+//! (the list lives in build.zig) and no structs — integers, pointers and lengths
 //! only, which every FFI in the world gets right.
 //!
 //! The same surface serves a call (Phono) and a push-to-talk channel (Goul,

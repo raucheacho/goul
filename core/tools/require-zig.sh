@@ -7,10 +7,10 @@
 # on PATH, and what comes out is a wall of compile errors from inside build.zig
 # rather than "wrong version". That is a long way to travel for a `brew unlink`.
 #
-# The comparison is exact, not "at least". The committed artefacts
-# (apps/web/public/goul-audio.wasm and the two mobile ones) are byte-for-byte
-# reproducible from this source *at one version*, and CI checks that. A build
-# from a different Zig may be perfectly correct and still fail that check.
+# The comparison is exact, not "at least". The published artefacts (the .wasm
+# and the two mobile binaries) are byte-for-byte reproducible from this source
+# *at one version*: the version CI builds them with. A build from a different
+# Zig may be perfectly correct and still not be the binary that ships.
 
 require_zig() {
   ZIG="${ZIG:-zig}"
