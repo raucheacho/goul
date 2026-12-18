@@ -12,9 +12,10 @@
 //! Six bytes of overhead per 20 ms frame — 300 B/s next to roughly 3 kB/s of
 //! audio. Both fields earn their place:
 //!
-//!   * `stream_id` marks one press of the button. It is what lets a listener
-//!     tell "the same person kept talking" from "someone else started", which
-//!     the play-out buffer must know: inheriting the previous talker's backlog
+//!   * `stream_id` marks one transmission: one call, or one press of the
+//!     button on a push-to-talk channel. It is what lets a listener tell "the
+//!     same person kept talking" from "someone else started", which the
+//!     play-out buffer must know: inheriting the previous talker's backlog
 //!     would replay their last word over the new one.
 //!
 //!   * `seq` is not needed for ordering — the transport is a WebSocket over
@@ -78,7 +79,8 @@ pub fn decode(bytes: []const u8) ParseError!Frame {
 /// repeat, and n>1 when the server dropped n-1 frames in between.
 ///
 /// The wrap matters in practice: at 50 frames a second a stream passes 65535
-/// after about 22 minutes, which a channel left open on a long shift reaches.
+/// after about 22 minutes — a long call, or a channel left open on a long
+/// shift, reaches it.
 pub fn distance(previous: u16, current: u16) u16 {
     return current -% previous;
 }

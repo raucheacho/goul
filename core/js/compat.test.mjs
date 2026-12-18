@@ -81,13 +81,16 @@ function decode(w, frames) {
 
 const energy = (pcm) => pcm.reduce((sum, v) => sum + v * v, 0) / pcm.length;
 
-test("les mêmes constantes et la même ABI que le binaire en service", async () => {
+test("les mêmes constantes, et l'ABI du binaire en service toujours là", async () => {
   const [old, now] = await Promise.all([load(LEGACY), load(CURRENT)]);
   assert.equal(now.goul_frame_samples(), old.goul_frame_samples());
   assert.equal(now.goul_sample_rate(), old.goul_sample_rate());
   assert.equal(now.goul_frame_buffer_cap(), old.goul_frame_buffer_cap());
-  const names = (w) => Object.keys(w).filter((n) => n.startsWith("goul_")).sort();
-  assert.deepEqual(names(now), names(old));
+  // Tout ce que l'ancien exposait existe encore, sous le même nom. Le nouveau
+  // peut en offrir davantage (le mélange de plusieurs voix) : un client
+  // construit contre l'ancien n'en voit rien.
+  const names = (w) => Object.keys(w).filter((n) => n.startsWith("goul_"));
+  for (const name of names(old)) assert.ok(names(now).includes(name), `${name} a disparu`);
 });
 
 test("ce que l'ancien émet, le nouveau le joue — et l'inverse", async () => {

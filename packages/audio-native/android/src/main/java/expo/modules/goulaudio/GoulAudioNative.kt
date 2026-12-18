@@ -70,4 +70,26 @@ internal object GoulAudioNative {
 
   /** received, played, droppedLate, droppedFull, underruns, concealed. */
   external fun recvStats(out: IntArray): Int
+
+  // Plusieurs voix entendues ensemble, mélangées (voir goul_mix_* dans le cœur).
+
+  /** Up to [voices] streams at once, 1 to 16. */
+  external fun mixOpen(voices: Int, targetMs: Int, maxMs: Int): Int
+
+  /** Hands the first [length] bytes of [frame] to the mix. */
+  external fun mixPush(length: Int): Int
+
+  /** Writes the next 20 ms of every voice, summed, into [pcm]. */
+  external fun mixPull(): Int
+
+  external fun mixEndStream(streamId: Int)
+
+  external fun mixEndAll()
+
+  /** Stream ids heard in the last pull (their bits). Returns how many. */
+  external fun mixSpeakers(out: IntArray): Int
+
+  external fun mixStats(out: IntArray): Int
+
+  external fun mixClose()
 }

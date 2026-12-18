@@ -2,9 +2,9 @@
  * Le cœur audio de Goul, vu depuis JavaScript.
  *
  * The module behind this is the same one the phones run — same Opus settings,
- * same frame format, same play-out buffer. A dispatcher and a rider cannot
- * disagree about how a stream decodes, because there is only one
- * implementation of it.
+ * same frame format, same play-out buffer — for calls and push-to-talk alike.
+ * Two ends of a conversation cannot disagree about how a stream decodes,
+ * because there is only one implementation of it.
  *
  * It imports nothing. No WASI shim, no filesystem, no clock: the browser hands
  * it memory and calls functions. That is the whole host surface.
@@ -32,7 +32,19 @@ interface Exports {
   goul_frame_buffer(): number;
   goul_frame_buffer_cap(): number;
   goul_stats_buffer(): number;
+
+  goul_mix_open(voices: number, targetMs: number, maxMs: number): number;
+  goul_mix_push(bytes: number, len: number): number;
+  goul_mix_pull(pcm: number, pcmCap: number): number;
+  goul_mix_end_stream(streamId: number): void;
+  goul_mix_end_all(): void;
+  goul_mix_speakers(out: number, cap: number): number;
+  goul_mix_stats(out: number, cap: number): number;
+  goul_mix_close(): void;
 }
+
+/** The most voices a mix can hear at once. */
+export const MAX_VOICES = 16;
 
 /** Mirrors the codes in abi.zig. */
 export class AudioError extends Error {
@@ -69,6 +81,12 @@ export interface PlayoutStats {
   underruns: number;
   /** Frames the decoder invented to cover a gap. */
   concealed: number;
+}
+
+export interface MixOptions extends ReceiverOptions {
+  /** Voices heard at once, 1 to 16. A stream beyond is refused, never allowed
+   *  to cut someone off. */
+  voices: number;
 }
 
 export interface ReceiverOptions {
@@ -110,9 +128,9 @@ export class GoulAudio {
   // ── Émission ──────────────────────────────────────────────────────────────
 
   /**
-   * Opens a transmission. `streamId` identifies this press of the button and
-   * must match the one announced on the control channel, or listeners will
-   * treat the audio as belonging to nobody.
+   * Opens a transmission. `streamId` identifies it — one call, or one press
+   * of the button — and must match the one announced on the control channel,
+   * or listeners will treat the audio as belonging to nobody.
    */
   openSender(streamId: number, bitrate = 24_000): void {
     const code = this.wasm.goul_send_open(streamId >>> 0, bitrate);
@@ -154,12 +172,7 @@ export class GoulAudio {
 
   /** Hands a frame straight off the socket to the play-out buffer. */
   push(frame: Uint8Array): void {
-    const cap = this.wasm.goul_frame_buffer_cap();
-    if (frame.length > cap) throw new AudioError(-1, "trame trop grande");
-
-    const ptr = this.wasm.goul_frame_buffer();
-    new Uint8Array(this.wasm.memory.buffer, ptr, cap).set(frame);
-
+    const ptr = this.writeFrame(frame);
     const code = this.wasm.goul_recv_push(ptr, frame.length);
     if (code < 0) throw new AudioError(code, "réception d’une trame");
   }
@@ -198,6 +211,75 @@ export class GoulAudio {
     const count = this.wasm.goul_recv_stats(ptr, 6);
     if (count < 0) throw new AudioError(count, "statistiques");
 
+    return this.readStats(ptr);
+  }
+
+  // ── Plusieurs voix ────────────────────────────────────────────────────────
+  //
+  // Several transmissions heard at once — a group call, a live audio room —
+  // mixed into one signal. Who may speak is the app's to decide: this only
+  // mixes what arrives. It can be open alongside the single receiver.
+
+  openMix({ voices, targetMs = 120, maxMs = 400 }: MixOptions): void {
+    const code = this.wasm.goul_mix_open(voices, targetMs, maxMs);
+    if (code < 0) throw new AudioError(code, "ouverture du mélange");
+  }
+
+  /** Hands a frame off the socket to the mix; its stream id picks the voice. */
+  pushMix(frame: Uint8Array): void {
+    const ptr = this.writeFrame(frame);
+    const code = this.wasm.goul_mix_push(ptr, frame.length);
+    if (code < 0) throw new AudioError(code, "réception d’une trame (mélange)");
+  }
+
+  /**
+   * The next 20 ms, every voice summed, or null when nobody is heard. The
+   * view aliases the module's memory until the next call.
+   */
+  pullMix(): Int16Array | null {
+    const ptr = this.wasm.goul_pcm_buffer();
+    const samples = this.wasm.goul_mix_pull(ptr, this.frameSamples);
+    if (samples < 0) throw new AudioError(samples, "lecture (mélange)");
+    if (samples === 0) return null;
+    return this.pcmView(ptr).subarray(0, samples);
+  }
+
+  /** One transmission is over (or all of them, without an id); what is
+   *  buffered still plays out. */
+  endMixStream(streamId?: number): void {
+    if (streamId === undefined) this.wasm.goul_mix_end_all();
+    else this.wasm.goul_mix_end_stream(streamId >>> 0);
+  }
+
+  /** The stream ids heard in the last frame `pullMix` returned. */
+  speakers(): number[] {
+    const ptr = this.wasm.goul_stats_buffer();
+    const count = this.wasm.goul_mix_speakers(ptr, MAX_VOICES);
+    if (count < 0) throw new AudioError(count, "voix entendues");
+    return Array.from(new Uint32Array(this.wasm.memory.buffer, ptr, count));
+  }
+
+  /** The play-out counters of every voice, added up. */
+  mixStats(): PlayoutStats {
+    const ptr = this.wasm.goul_stats_buffer();
+    const count = this.wasm.goul_mix_stats(ptr, 6);
+    if (count < 0) throw new AudioError(count, "statistiques (mélange)");
+    return this.readStats(ptr);
+  }
+
+  closeMix(): void {
+    this.wasm.goul_mix_close();
+  }
+
+  private writeFrame(frame: Uint8Array): number {
+    const cap = this.wasm.goul_frame_buffer_cap();
+    if (frame.length > cap) throw new AudioError(-1, "trame trop grande");
+    const ptr = this.wasm.goul_frame_buffer();
+    new Uint8Array(this.wasm.memory.buffer, ptr, cap).set(frame);
+    return ptr;
+  }
+
+  private readStats(ptr: number): PlayoutStats {
     const values = new Uint32Array(this.wasm.memory.buffer, ptr, 6);
     return {
       received: values[0]!,

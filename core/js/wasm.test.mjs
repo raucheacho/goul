@@ -36,6 +36,14 @@ const API = [
   "goul_frame_buffer",
   "goul_frame_buffer_cap",
   "goul_stats_buffer",
+  "goul_mix_open",
+  "goul_mix_push",
+  "goul_mix_pull",
+  "goul_mix_end_stream",
+  "goul_mix_end_all",
+  "goul_mix_speakers",
+  "goul_mix_stats",
+  "goul_mix_close",
 ];
 
 async function load() {
@@ -199,4 +207,52 @@ test("une trame corrompue est rejetée", async () => {
   // Shorter than the six-byte header.
   new Uint8Array(w.memory.buffer, framePtr, 3).set([1, 2, 3]);
   assert.equal(w.goul_recv_push(framePtr, 3), -1);
+});
+
+test("plusieurs voix à la fois : chacune entendue, aucune coupée", async () => {
+  // Trois modules : deux téléphones qui parlent, un auditeur qui mélange.
+  const [alice, bob, room] = await Promise.all([load(), load(), load()]).then((all) => all.map((m) => m.w));
+  const samples = room.goul_frame_samples();
+  const rate = room.goul_sample_rate();
+
+  const speak = (w, id) => {
+    assert.equal(w.goul_send_open(id, 24000), 0);
+    const phase = { value: 0 };
+    return () => {
+      const pcm = w.goul_pcm_buffer();
+      new Int16Array(w.memory.buffer, pcm, samples).set(tone(samples, rate, phase));
+      const n = w.goul_send_push(pcm, samples, w.goul_frame_buffer(), w.goul_frame_buffer_cap());
+      return new Uint8Array(w.memory.buffer, w.goul_frame_buffer(), n).slice();
+    };
+  };
+  const fromAlice = speak(alice, 0xa11ce);
+  const fromBob = speak(bob, 0xb0b);
+
+  const push = (frame) => {
+    new Uint8Array(room.memory.buffer, room.goul_frame_buffer(), frame.length).set(frame);
+    return room.goul_mix_push(room.goul_frame_buffer(), frame.length);
+  };
+
+  assert.equal(room.goul_mix_open(4, 40, 400), 0);
+  let both = 0;
+  for (let i = 0; i < 25; i++) {
+    assert.equal(push(fromAlice()), 0);
+    assert.equal(push(fromBob()), 0);
+    if (room.goul_mix_pull(room.goul_pcm_buffer(), samples) === samples) {
+      const n = room.goul_mix_speakers(room.goul_stats_buffer(), 16);
+      const ids = Array.from(new Uint32Array(room.memory.buffer, room.goul_stats_buffer(), n));
+      if (ids.includes(0xa11ce) && ids.includes(0xb0b)) both++;
+    }
+  }
+  assert.ok(both >= 20, `les deux voix entendues ensemble ${both} fois sur 25`);
+
+  // Bob relâche : la suite ne contient plus que la voix d'Alice.
+  room.goul_mix_end_stream(0xb0b);
+  for (let i = 0; i < 10; i++) {
+    push(fromAlice());
+    room.goul_mix_pull(room.goul_pcm_buffer(), samples);
+  }
+  const n = room.goul_mix_speakers(room.goul_stats_buffer(), 16);
+  assert.deepEqual(Array.from(new Uint32Array(room.memory.buffer, room.goul_stats_buffer(), n)), [0xa11ce]);
+  room.goul_mix_close();
 });

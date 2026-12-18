@@ -1,0 +1,28 @@
+{
+  "name": "@raucheacho/goul-talkie",
+  "version": "2.0.0",
+  "description": "A push-to-talk walkie-talkie on top of goul-audio-native: loudspeaker by default, music mode for Bluetooth headsets, a beep when the channel opens, pause during other apps' calls.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/raucheacho/goul.git",
+    "directory": "packages/talkie"
+  },
+  "homepage": "https://github.com/raucheacho/goul/tree/main/packages/talkie#readme",
+  "keywords": [
+    "push-to-talk",
+    "walkie-talkie",
+    "opus",
+    "expo",
+    "react-native"
+  ],
+  "main": "index.ts",
+  "types": "index.ts",
+  "files": [
+    "index.ts",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@raucheacho/goul-audio-native": "^2.0.0"
+  }
+}

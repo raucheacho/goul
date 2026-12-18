@@ -1,7 +1,9 @@
 # @raucheacho/goul-audio-web
 
 Goul's audio core for the browser: the same code the phones run (Opus codec,
-wire framing, jitter buffer), compiled to WebAssembly.
+wire framing, jitter buffer), compiled to WebAssembly. It carries voice for
+**calls and push-to-talk** alike: a *transmission* is one call, or one press
+of the button, each with its own stream id.
 
 ```sh
 npm install @raucheacho/goul-audio-web
@@ -18,8 +20,13 @@ npm install @raucheacho/goul-audio-web
 Both files in `assets/` must be **served with your page**: an AudioWorklet is
 loaded from a URL, not imported.
 
+The `AudioContext` **must run at 48 kHz** — the codec's rate; nothing
+resamples. Left at its default (often 44.1 kHz on Windows), the worklets
+refuse to start and answer `{ type: "error", message }`.
+
 ```js
-// In the page: load the worklets, then hand each one the module's bytes.
+// In the page: a 48 kHz context, the worklets, then each one gets the module's bytes.
+const context = new AudioContext({ sampleRate: 48000 });
 // It answers { type: "ready" }, or { type: "error", message }.
 await context.audioWorklet.addModule("/goul-ptt-worklets.js");
 const bytes = await (await fetch("/goul-audio.wasm")).arrayBuffer();
@@ -41,12 +48,30 @@ audio.openSender(streamId);
 const frame = audio.encode(pcm); // Int16Array of 960 samples → one wire frame
 ```
 
+## Several voices at once
+
+By default the play-out takes one transmission at a time, a new one replacing
+the last: a call between two, a push-to-talk channel. Opened with `voices`
+(1 to 16), it hears that many at once and mixes them, routed by stream id: a
+group call, a live audio room.
+
+```js
+playback.port.postMessage({ type: "open", targetMs: 120, maxMs: 400, voices: 8 });
+playback.port.postMessage({ type: "end", streamId });   // that talker is done (no id: all)
+// → { type: "speakers", ids } whenever the set of voices heard changes
+```
+
+Off the audio thread: `openMix`, `pushMix`, `pullMix`, `endMixStream`,
+`speakers`, `mixStats`, `closeMix` (`MAX_VOICES` is 16).
+
 ## Format
 
 48 kHz mono, 20 ms frames (960 samples). Each frame on the wire is a 4-byte
 stream id and a 2-byte sequence number (little-endian), followed by one Opus
 packet. When the network runs late, the jitter buffer **drops** audio rather
-than playing it back faster.
+than playing it back faster. A frame dropped by the server is rebuilt in place
+(from the next packet's FEC, or by concealment), and the end of a transmission
+always plays out once `end` is sent.
 
 ## Development
 

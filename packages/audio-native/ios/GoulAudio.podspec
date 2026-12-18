@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
   s.name           = 'GoulAudio'
-  s.version        = '1.1.0'
-  s.summary        = "Goul's push-to-talk audio engine for Expo: capture, playback and routing around the shared core."
+  s.version        = '2.0.0'
+  s.summary        = "Goul's low-level audio engine for Expo: capture, playback and routing around the shared core."
   s.license        = 'MIT'
   s.author         = 'raucheacho'
   s.homepage       = 'https://github.com/raucheacho/goul'

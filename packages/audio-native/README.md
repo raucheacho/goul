@@ -1,9 +1,13 @@
 # @raucheacho/goul-audio-native
 
-The push-to-talk audio engine for Expo apps (Android, iOS), around the Goul
-core: capture, playback and routing in Kotlin and Swift, with the Opus codec,
-framing and jitter buffer of the core built by this repository for the same
-version. Used by Goul and Livro.
+Goul's low-level audio engine for Expo apps (Android, iOS): capture, playback
+of one voice or several mixed, output routing and interruption events, in
+Kotlin and Swift, around the Opus codec, framing and jitter buffer of the core
+built by this repository for the same version.
+
+It has no product logic. *When* to listen, talk or switch output is the app's
+call: a push-to-talk channel (see [`@raucheacho/goul-talkie`](../talkie)), a
+phone call with CallKit or Telecom (Phono), voice notes, a live audio room.
 
 Audio never crosses into JavaScript as samples: only as encoded frames, on
 their way to the socket and back.
@@ -20,39 +24,59 @@ Android ships `arm64-v8a` only. The app declares `BLUETOOTH_CONNECT` (Android
 12+) to route voice to a Bluetooth headset; `RECORD_AUDIO` and
 `MODIFY_AUDIO_SETTINGS` come with the module.
 
-## Use
+## Use from JavaScript
 
 ```ts
-import * as GoulAudio from "@raucheacho/goul-audio-native";
+import * as audio from "@raucheacho/goul-audio-native";
 
-const paused = await GoulAudio.startListening(120, 400); // target and max buffer, ms (the defaults)
-GoulAudio.onFrame((frame) => socket.send(frame));        // while transmitting
-GoulAudio.receive(frame);                                 // each frame from the socket
-GoulAudio.onAudioState((paused) => …);                    // another app's call
-await GoulAudio.startTransmitting(streamId, bitrate);
+audio.setRoute("speaker");
+const paused = await audio.startListening({ targetMs: 120, maxMs: 400 });
+audio.onFrame((frame) => socket.send(frame));   // while transmitting
+audio.receive(frame);                            // each frame from the socket
+await audio.startTransmitting(streamId);
 ```
 
 | Function | Purpose |
 |---|---|
-| `startListening(targetMs, maxMs)` | Opens playback. Resolves `true` if it starts paused because a call holds the audio |
-| `receive(frame)`, `endStream()` | Feeds the play-out buffer; ends the current talker's stream |
-| `startTransmitting(streamId, bitrate)`, `stopTransmitting()` | Microphone on and off (24 kb/s by default). Rejects with `ERR_AUDIO_BUSY` during a call, which `isAudioBusy(error)` recognises |
-| `onFrame(listener)`, `onAudioState(listener)` | Encoded frames to send; paused or resumed by another app's call |
-| `setMusicMode(on)` | Holds the call audio route only during an exchange and releases it 10 s after, so a Bluetooth headset goes back to music |
-| `prepare()` | Someone took the floor: open the output before their voice arrives (music mode) |
+| `startListening({ targetMs, maxMs, voices })` | Opens playback. Without `voices`, one stream at a time, a new one replacing the last. With `voices` (1 to 16), that many streams heard at once, mixed: a group call, a live room. Resolves `true` if it starts paused because another app's call holds the audio |
+| `receive(frame)`, `endStream(streamId?)` | Feeds the play-out buffer or the mix; ends a stream, whose last frames then play out (with `voices`: that stream, or all without an id) |
+| `speakers()` | With `voices`: the stream ids heard in the last frame played |
+| `startTransmitting(streamId, bitrate)`, `stopTransmitting()` | Microphone on and off (24 kb/s by default). `streamId` is any 32-bit id, signed or not. Resolves `true` if the output had to open for it. Rejects with `ERR_AUDIO_BUSY` during another app's call (`isAudioBusy`) |
+| `onFrame`, `onAudioState`, `onRoute` | Encoded frames to send; paused or resumed by another app's call; the output in use (`speaker`, `earpiece`, `headset`, `bluetooth`, `none`) |
+| `setRoute(route)`, `output()` | `speaker` (headset, else loudspeaker, never the earpiece), `earpiece` (headset, else earpiece, as a phone call), `loudspeaker` (the call's speaker button: the loudspeaker instead of the earpiece). A connected headset always comes first |
+| `setPauseOnInterruption(on)` | Pause during another app's call and resume by itself (on by default) |
+| `setReleaseWhenIdle(ms)` | Android: hold the communication route only during activity, released after `ms` of silence (0, the default: the whole session) |
+| `setBluetoothCallChannel(on)` | iOS, `speaker` route: take a Bluetooth headset's call channel (default) or leave it on its music channel |
+| `prepare()`, `awaitOutputReady(ms)`, `playTone(ms)` | Open the output before a voice arrives; wait for a headset's call channel; a short beep on the voice channel (Android) |
 | `requestMicrophone()`, `requestBluetoothRouting()` | Ask the permissions explicitly (the platforms do not) |
 | `stats()` | `received, played, droppedLate, droppedFull, underruns, concealed` |
 | `stop()` | Releases everything |
 
-## Behaviour worth knowing
+## Microphone
 
-- **Routing**: Android uses `MODE_IN_COMMUNICATION` and prefers Bluetooth,
-  then wired, then the loudspeaker, never the earpiece; iOS uses
-  `playAndRecord` with `videoChat` and `mixWithOthers`.
-- **The communication mode is always released** (`MODE_NORMAL`) on stop and
-  during another app's call; restoring "the previous mode" kept it forever
-  when that mode belonged to a call.
-- **During a call** in another app, the engine pauses and resumes by itself.
+With an output open (a call, a talkie), the platform's voice-call path with its
+echo cancellation and automatic gain. Without one (recording a voice note),
+the phone's own microphone, since a Bluetooth headset's microphone is silent
+without its call channel. On Android devices without automatic gain control,
+a voice note is recorded from the raw microphone, and the engine applies its
+own gain.
+
+## Use from an app's native code
+
+One engine per app, shared with the JavaScript module: `AudioEngine.shared(context)`
+in Kotlin, `AudioEngine.shared` in Swift. A call engine that must run without
+JavaScript (lock screen, CallKit, Telecom) drives it directly:
+
+- `reserved = true` while it holds the engine: the JavaScript module then
+  refuses to start (`ERR_ENGINE_RESERVED`, `isEngineReserved`) and ignores the
+  rest, and other apps' calls no longer pause it;
+- `startPlayback` / `startListening(…, managedSession: true)` on iOS when
+  CallKit activates the session, after `prepareSession()`;
+- `addRouteListener` to follow the output (to turn the screen off against the
+  cheek, for instance: that is the app's business, not the engine's).
+
+The Android gradle project is named `goul-audio`
+(`implementation project(':goul-audio')`), the pod `GoulAudio`.
 
 ## Local development
 
@@ -61,5 +85,6 @@ make -C core android ios                    # build the core
 packages/audio-native/scripts/copy-binaries.sh
 ```
 
-Then point an app at this folder. A release (`vX.Y.Z` tag) copies the
-binaries of that version into the package and publishes it.
+Then point an app at this folder (`npm pack` gives the exact published
+contents). A release (`vX.Y.Z` tag) copies the binaries of that version into
+the package and publishes it.

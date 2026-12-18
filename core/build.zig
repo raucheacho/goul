@@ -38,7 +38,7 @@ const opus_defines = [_][]const u8{
     "-DDISABLE_FLOAT_API",
 
     // Opus 1.5 ships a neural network for packet loss concealment. It is very
-    // good and it costs megabytes; a delivery radio does not need it, and the
+    // good and it costs megabytes; voice over a mobile link does not need it, and the
     // play-out buffer handles gaps with the plain Opus concealer. It is off
     // unless ENABLE_DEEP_PLC or ENABLE_DRED is defined, which we never do and
     // whose sources under dnn/ we do not compile — this define only drops the
@@ -226,6 +226,14 @@ const abi_exports = [_][]const u8{
     "goul_frame_buffer",
     "goul_frame_buffer_cap",
     "goul_stats_buffer",
+    "goul_mix_open",
+    "goul_mix_push",
+    "goul_mix_pull",
+    "goul_mix_end_stream",
+    "goul_mix_end_all",
+    "goul_mix_speakers",
+    "goul_mix_stats",
+    "goul_mix_close",
 };
 
 const TargetOptions = struct {

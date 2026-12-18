@@ -155,6 +155,88 @@ export fn Java_expo_modules_goulaudio_GoulAudioNative_recvStats(
     return stats_count;
 }
 
+// ── Plusieurs voix ──────────────────────────────────────────────────────────
+
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixOpen(
+    _: Env,
+    _: c.jobject,
+    voices: c.jint,
+    target_ms: c.jint,
+    max_ms: c.jint,
+) c.jint {
+    if (voices < 0 or target_ms < 0 or max_ms < 0) return abi.ERR_ARG;
+    return abi.goul_mix_open(@intCast(voices), @intCast(target_ms), @intCast(max_ms));
+}
+
+/// Hands the first `length` bytes of the frame buffer to the mix.
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixPush(
+    _: Env,
+    _: c.jobject,
+    length: c.jint,
+) c.jint {
+    if (length < 0) return abi.ERR_ARG;
+    return abi.goul_mix_push(abi.goul_frame_buffer(), @intCast(length));
+}
+
+/// Writes the next 20 ms of every voice, summed, into the PCM buffer.
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixPull(_: Env, _: c.jobject) c.jint {
+    return abi.goul_mix_pull(abi.goul_pcm_buffer(), codec.frame_size);
+}
+
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixEndStream(
+    _: Env,
+    _: c.jobject,
+    stream_id: c.jint,
+) void {
+    abi.goul_mix_end_stream(@bitCast(stream_id));
+}
+
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixEndAll(_: Env, _: c.jobject) void {
+    abi.goul_mix_end_all();
+}
+
+/// Stream ids heard in the last pull, into a Kotlin `IntArray` (their bit
+/// patterns: a stream id is unsigned, a jint is not). Returns how many.
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixSpeakers(
+    env: Env,
+    _: c.jobject,
+    out: c.jintArray,
+) c.jint {
+    var ids: [16]u32 = undefined;
+    const length = call(env).GetArrayLength.?(env, out);
+    const cap: usize = @intCast(@max(0, @min(length, ids.len)));
+    const n = abi.goul_mix_speakers(&ids, cap);
+    if (n <= 0) return n;
+
+    var signed: [16]c.jint = undefined;
+    for (ids[0..@intCast(n)], 0..) |id, i| signed[i] = @bitCast(id);
+    call(env).SetIntArrayRegion.?(env, out, 0, n, &signed);
+    return n;
+}
+
+/// Counters of every voice added up, into an `IntArray` of at least six.
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixStats(
+    env: Env,
+    _: c.jobject,
+    out: c.jintArray,
+) c.jint {
+    const stats_count = 6;
+    if (call(env).GetArrayLength.?(env, out) < stats_count) return abi.ERR_ARG;
+
+    var values: [stats_count]u32 = undefined;
+    const written = abi.goul_mix_stats(&values, stats_count);
+    if (written < 0) return written;
+
+    var signed: [stats_count]c.jint = undefined;
+    for (values, 0..) |value, i| signed[i] = @intCast(value);
+    call(env).SetIntArrayRegion.?(env, out, 0, stats_count, &signed);
+    return stats_count;
+}
+
+export fn Java_expo_modules_goulaudio_GoulAudioNative_mixClose(_: Env, _: c.jobject) void {
+    abi.goul_mix_close();
+}
+
 // ── Renseignements ──────────────────────────────────────────────────────────
 
 export fn Java_expo_modules_goulaudio_GoulAudioNative_frameSamples(_: Env, _: c.jobject) c.jint {

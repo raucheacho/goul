@@ -1,9 +1,13 @@
 //! L'ABI C : ce que Kotlin, Swift et JavaScript appellent réellement.
 //!
 //! Deliberately small and deliberately boring. Every platform binding is a
-//! place a bug can hide, so the surface they share is eight functions and no
-//! structs — integers, pointers and lengths only, which every FFI in the world
-//! gets right.
+//! place a bug can hide, so the surface they share is fifteen functions (the
+//! list lives in build.zig) and no structs — integers, pointers and lengths
+//! only, which every FFI in the world gets right.
+//!
+//! The same surface serves a call (Phono) and a push-to-talk channel (Goul,
+//! Livro): a *transmission* is one call in the first case, one press of the
+//! button in the second.
 //!
 //! The asymmetry between the two sides is the design, not an accident:
 //!
@@ -20,6 +24,7 @@ const core = @import("core.zig");
 const frame = core.frame;
 const jitter = core.jitter;
 const codec = core.codec;
+const mixer = core.mixer;
 
 /// A fixed heap, allocated once. There is no `malloc` worth relying on across
 /// Android, iOS and a freestanding WebAssembly module, and an audio path
@@ -78,9 +83,9 @@ const Sender = struct {
 
 var sender: ?Sender = null;
 
-/// Opens a transmission. `stream_id` identifies this press of the button and
-/// must be the same one the control event announced, or listeners will treat
-/// the audio as belonging to nobody.
+/// Opens a transmission. `stream_id` identifies it — one press of the button,
+/// or one call — and must be the same one the control event announced, or
+/// listeners will treat the audio as belonging to nobody.
 pub export fn goul_send_open(stream_id: u32, bitrate: i32) c_int {
     goul_send_close();
     sender = .{
@@ -141,21 +146,26 @@ var receiver: ?Receiver = null;
 pub export fn goul_recv_open(target_ms: u32, max_ms: u32) c_int {
     goul_recv_close();
     var decoder = codec.Decoder.init(recv_allocator) catch |err| return toCode(err);
-    errdefer decoder.deinit();
 
-    receiver = .{
-        .decoder = decoder,
-        .buffer = jitter.Buffer.init(recv_allocator, .{
-            .target_ms = target_ms,
-            .max_ms = max_ms,
-        }) catch |err| return toCode(err),
+    // Pas d'`errdefer` ici : cette fonction rend un code, pas une erreur, et il
+    // ne se déclencherait jamais. Le décodeur est donc rendu à la main.
+    const buffer = jitter.Buffer.init(recv_allocator, .{
+        .target_ms = target_ms,
+        .max_ms = max_ms,
+    }) catch |err| {
+        decoder.deinit();
+        recv_fba.reset();
+        return toCode(err);
     };
+
+    receiver = .{ .decoder = decoder, .buffer = buffer };
     return OK;
 }
 
-/// Hands a frame straight off the socket to the buffer. Cheap on purpose:
-/// this runs on whatever thread the WebSocket delivers on, and it must not
-/// block the audio thread that is pulling.
+/// Hands a frame straight off the socket to the buffer. Cheap on purpose: the
+/// binding calls it under the same lock as `goul_recv_pull` (one call at a
+/// time, see the scratch buffers below), so it must hold the audio thread for
+/// as little as possible.
 pub export fn goul_recv_push(bytes: [*]const u8, len: usize) c_int {
     var r = &(receiver orelse return ERR_STATE);
     const parsed = frame.decode(bytes[0..len]) catch return ERR_ARG;
@@ -179,10 +189,15 @@ pub export fn goul_recv_pull(pcm: [*]i16, pcm_cap: usize) c_int {
             break :blk @intCast(n);
         },
         // One frame per call: the caller asked for 20 ms and gets 20 ms. The
-        // rest of the gap is concealed on the following calls, which is what
-        // keeps playback on the clock instead of catching up in a burst.
+        // buffer hands out the rest of the gap on the following calls, which
+        // is what keeps playback on the clock instead of catching up in a burst.
         .conceal => blk: {
             const n = r.decoder.conceal(pcm[0..pcm_cap]) catch |err| break :blk toCode(err);
+            break :blk @intCast(n);
+        },
+        // The last frame of a gap, from the FEC copy in the packet after it.
+        .recover => |next| blk: {
+            const n = r.decoder.recover(next, pcm[0..pcm_cap]) catch |err| break :blk toCode(err);
             break :blk @intCast(n);
         },
     };
@@ -202,6 +217,100 @@ pub export fn goul_recv_close() void {
     // Le tas de réception n'appartient qu'à ce sens : le rendre entier ici,
     // plutôt que de compter sur l'ordre des libérations ci-dessus.
     recv_fba.reset();
+}
+
+// ── Plusieurs voix ──────────────────────────────────────────────────────────
+//
+// The receiver above follows one transmission at a time, which is right when
+// one person holds the floor. These functions hear several at once — a group
+// call, a live audio room — and mix them. Who may speak is the app's to decide;
+// this only mixes what arrives.
+//
+// Their own heap, like each direction above: opening and closing the mix never
+// touches the single receiver, and both can be open together.
+
+/// Sixteen voices, each a decoder (~18 KB) and up to 64 slots of ~1 KB.
+var mix_heap: [1536 * 1024]u8 = undefined;
+var mix_fba = std.heap.FixedBufferAllocator.init(&mix_heap);
+const mix_allocator = mix_fba.threadSafeAllocator();
+
+var mix: ?mixer.Mixer = null;
+
+/// Opens the mix for up to `voices` simultaneous streams (1 to 16). A stream
+/// arriving when all voices are taken is refused, never allowed to cut
+/// someone off.
+pub export fn goul_mix_open(voices: u32, target_ms: u32, max_ms: u32) c_int {
+    goul_mix_close();
+    if (voices == 0 or voices > mixer.max_voices) return ERR_ARG;
+    mix = mixer.Mixer.init(mix_allocator, .{
+        .voices = @intCast(voices),
+        .target_ms = target_ms,
+        .max_ms = max_ms,
+    }) catch |err| {
+        mix_fba.reset();
+        return toCode(err);
+    };
+    return OK;
+}
+
+/// Hands a frame off the socket to the mix, whoever sent it: the stream id in
+/// its header says which voice it belongs to.
+pub export fn goul_mix_push(bytes: [*]const u8, len: usize) c_int {
+    const m = if (mix) |*m| m else return ERR_STATE;
+    const parsed = frame.decode(bytes[0..len]) catch return ERR_ARG;
+    m.push(parsed);
+    return OK;
+}
+
+/// The next 20 ms, every voice heard summed. Returns the samples written — a
+/// whole frame — or 0 when nobody is heard. Never blocks.
+pub export fn goul_mix_pull(pcm: [*]i16, pcm_cap: usize) c_int {
+    const m = if (mix) |*m| m else return ERR_STATE;
+    if (pcm_cap < codec.frame_size) return ERR_ARG;
+    return @intCast(m.pull(pcm[0..pcm_cap]));
+}
+
+/// One transmission is over; what it still holds plays out.
+pub export fn goul_mix_end_stream(stream_id: u32) void {
+    if (mix) |*m| m.endStream(stream_id);
+}
+
+/// Every transmission is over.
+pub export fn goul_mix_end_all() void {
+    if (mix) |*m| m.endAll();
+}
+
+/// The stream ids heard in the last frame `goul_mix_pull` returned, for a
+/// "who is speaking" display. Returns how many were written to `out`.
+pub export fn goul_mix_speakers(out: [*]u32, cap: usize) c_int {
+    const m = if (mix) |*m| m else return ERR_STATE;
+    const heard = m.speakers();
+    const n = @min(heard.len, cap);
+    @memcpy(out[0..n], heard[0..n]);
+    return @intCast(n);
+}
+
+/// The play-out counters of every voice added up, in the order of
+/// `goul_recv_stats`.
+pub export fn goul_mix_stats(out: [*]u32, cap: usize) c_int {
+    const m = if (mix) |*m| m else return ERR_STATE;
+    if (cap < 6) return ERR_ARG;
+    const s = m.stats();
+    out[0] = s.received;
+    out[1] = s.played;
+    out[2] = s.dropped_late;
+    out[3] = s.dropped_full;
+    out[4] = s.underruns;
+    out[5] = s.concealed;
+    return 6;
+}
+
+pub export fn goul_mix_close() void {
+    if (mix) |*m| {
+        m.deinit(mix_allocator);
+        mix = null;
+    }
+    mix_fba.reset();
 }
 
 // ── Tampons d'échange ───────────────────────────────────────────────────────
@@ -242,7 +351,10 @@ pub export fn goul_frame_buffer_cap() c_int {
 /// four-byte alignment, which a `[N]u8` does not promise, and a statistics
 /// call that quietly corrupted the frame being sent would be a nasty way to
 /// find that out.
-var stats_scratch: [6]u32 = undefined;
+///
+/// Sixteen entries: six play-out counters, or up to `mixer.max_voices` stream
+/// ids for `goul_mix_speakers`.
+var stats_scratch: [mixer.max_voices]u32 = undefined;
 
 pub export fn goul_stats_buffer() [*]u32 {
     return &stats_scratch;
@@ -325,4 +437,111 @@ test "réouvrir sans fermer ne fuit pas" {
         try testing.expectEqual(OK, goul_recv_open(120, 400));
     }
     goul_recv_close();
+}
+
+/// Encode `count` trames d'un ton et les remet à la réception, sauf `skip`.
+fn feed(count: u16, skip: ?u16) !void {
+    var phase: f32 = 0;
+    var out: [frame.max_frame_len]u8 = undefined;
+    for (0..count) |i| {
+        for (&pcm_scratch) |*s| {
+            s.* = @intFromFloat(@sin(phase) * 8000.0);
+            phase += 2.0 * std.math.pi * 440.0 / 48_000.0;
+        }
+        const n = goul_send_push(&pcm_scratch, codec.frame_size, &out, out.len);
+        try testing.expect(n > 0);
+        if (skip != null and skip.? == i) continue;
+        try testing.expectEqual(OK, goul_recv_push(&out, @intCast(n)));
+    }
+}
+
+// Un « oui » plus court que la cible : il doit sortir quand l'émetteur relâche,
+// pas attendre un seuil qu'aucune trame ne viendra plus franchir.
+test "la fin d'une transmission est jouée, même sous la cible" {
+    try testing.expectEqual(OK, goul_recv_open(120, 400));
+    defer goul_recv_close();
+    try testing.expectEqual(OK, goul_send_open(1, 24_000));
+    defer goul_send_close();
+
+    try feed(4, null);
+    try testing.expectEqual(@as(c_int, 0), goul_recv_pull(&pcm_scratch, pcm_scratch.len));
+
+    goul_recv_end_stream();
+    for (0..4) |_| {
+        try testing.expectEqual(@as(c_int, codec.frame_size), goul_recv_pull(&pcm_scratch, pcm_scratch.len));
+    }
+    try testing.expectEqual(@as(c_int, 0), goul_recv_pull(&pcm_scratch, pcm_scratch.len));
+}
+
+// Une trame perdue est rebâtie (FEC) à sa place : le nombre de trames jouées
+// est celui qui a été émis, et la statistique dit vrai.
+test "une trame perdue est rebâtie à sa place" {
+    try testing.expectEqual(OK, goul_recv_open(20, 400));
+    defer goul_recv_close();
+    try testing.expectEqual(OK, goul_send_open(2, 24_000));
+    defer goul_send_close();
+
+    try feed(10, 5);
+    goul_recv_end_stream();
+
+    var played: u32 = 0;
+    while (goul_recv_pull(&pcm_scratch, pcm_scratch.len) == codec.frame_size) played += 1;
+    try testing.expectEqual(@as(u32, 10), played);
+
+    var stats: [6]u32 = undefined;
+    try testing.expectEqual(@as(c_int, 6), goul_recv_stats(&stats, 6));
+    try testing.expectEqual(@as(u32, 9), stats[0]); // reçues
+    try testing.expectEqual(@as(u32, 1), stats[5]); // rebâties
+    try testing.expectEqual(@as(u32, 0), stats[4]); // aucun sous-régime
+}
+
+// Seize voix à la latence la plus longue tiennent dans le tas, en boucle.
+test "le mélange s'ouvre et se ferme indéfiniment, même plein" {
+    for (0..100) |_| {
+        try testing.expectEqual(OK, goul_mix_open(16, 120, 2_000));
+        goul_mix_close();
+    }
+    try testing.expectEqual(ERR_ARG, goul_mix_open(0, 120, 400));
+    try testing.expectEqual(ERR_ARG, goul_mix_open(17, 120, 400));
+}
+
+// Deux orateurs à travers l'ABI, comme l'appellent les liaisons ; et la
+// réception d'un seul flux reste utilisable en même temps.
+test "deux voix mélangées à travers l'ABI" {
+    try testing.expectEqual(OK, goul_mix_open(4, 40, 400));
+    defer goul_mix_close();
+    try testing.expectEqual(OK, goul_recv_open(40, 400));
+    defer goul_recv_close();
+
+    // Un seul émetteur à la fois dans ce processus : les trames de chaque
+    // orateur sont préparées d'avance, puis livrées entrelacées.
+    var frames: [2][20][frame.max_frame_len]u8 = undefined;
+    var lengths: [2][20]usize = undefined;
+    var phase: f32 = 0;
+    for ([_]u32{ 11, 22 }, 0..) |id, who| {
+        try testing.expectEqual(OK, goul_send_open(id, 24_000));
+        for (0..20) |i| {
+            for (&pcm_scratch) |*s| {
+                s.* = @intFromFloat(@sin(phase) * 6000.0);
+                phase += 0.05 + 0.03 * @as(f32, @floatFromInt(who));
+            }
+            const n = goul_send_push(&pcm_scratch, codec.frame_size, &frames[who][i], frame.max_frame_len);
+            try testing.expect(n > 0);
+            lengths[who][i] = @intCast(n);
+        }
+    }
+    goul_send_close();
+
+    var heard_both: u32 = 0;
+    for (0..20) |i| {
+        for (0..2) |who| try testing.expectEqual(OK, goul_mix_push(&frames[who][i], lengths[who][i]));
+        if (goul_mix_pull(&pcm_scratch, pcm_scratch.len) == codec.frame_size and
+            goul_mix_speakers(&stats_scratch, stats_scratch.len) == 2) heard_both += 1;
+    }
+    try testing.expect(heard_both >= 15);
+
+    var stats: [6]u32 = undefined;
+    try testing.expectEqual(@as(c_int, 6), goul_mix_stats(&stats, 6));
+    try testing.expectEqual(@as(u32, 40), stats[0]);
+    try testing.expectEqual(@as(u32, 0), stats[3]);
 }

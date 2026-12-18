@@ -13,59 +13,127 @@ import android.media.AudioRecordingConfiguration
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.ToneGenerator
-import android.os.Build
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
-import expo.modules.kotlin.exception.CodedException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Les deux fils de l'audio : le micro et le haut-parleur.
+ * Le moteur audio de goul sur Android : le micro et le haut-parleur, autour du
+ * cœur.
  *
- * One thread each, and they never share a call into [GoulAudioNative] — the
- * scratch buffers behind it are single-occupancy. Capture only runs while
- * transmitting; playback runs for the whole session, because a radio has to be
- * able to receive at any moment — sauf en mode « musique » ([releaseWhenIdle]),
- * où la sortie n'est tenue que pendant les échanges.
+ * Bas niveau, sans métier. Il sait capter le micro en trames, jouer une voix
+ * ou en mélanger plusieurs, choisir une sortie, tenir la sortie seulement
+ * pendant l'activité, et signaler ce qui arrive (un appel d'une autre app, un
+ * changement de sortie). *Quand* s'en servir — un talkie, un appel, un vocal,
+ * un salon audio — est l'affaire de l'app qui l'utilise.
+ *
+ * Un seul moteur par app ([shared]) : le cœur n'a qu'un état d'émission et
+ * qu'un état de réception par sens. Il s'utilise du JavaScript (module
+ * GoulAudio) comme du code natif d'une app (un moteur d'appel qui doit tenir
+ * sans JavaScript, écran verrouillé) ; [reserved] dit qu'un propriétaire natif
+ * le tient.
+ *
+ * One thread each for capture and playback, and they never share a call into
+ * [GoulAudioNative] at the same time — the scratch buffers behind it are
+ * single-occupancy.
  *
  * The voice processing — echo cancellation, noise suppression, gain control —
- * is the platform's, not ours. `VOICE_COMMUNICATION` asks the OS for its
- * tuned capture path, and the three effects below are attached on top where
- * the device offers them. Writing that DSP by hand would be months of work to
- * arrive somewhere worse.
+ * is the platform's. `VOICE_COMMUNICATION` asks the OS for its tuned capture
+ * path, and the three effects below are attached on top where the device
+ * offers them.
  */
-internal class AudioEngine(
-  private val context: Context,
-  private val onFrame: (ByteArray) -> Unit,
-  private val onPause: (Boolean) -> Unit,
-) {
+class AudioEngine private constructor(private val context: Context) {
 
-  private companion object {
-    /** A press of the button lasts far longer than one buffer; four frames of
-     *  slack absorbs a scheduling hiccup without adding audible delay. */
-    const val BUFFER_FRAMES = 4
+  companion object {
+    /** Four frames of slack absorb a scheduling hiccup without audible delay. */
+    private const val BUFFER_FRAMES = 4
 
-    const val TAG = "GoulAudio"
+    private const val TAG = "GoulAudio"
 
     /** Le rythme des vérifications « un appel est-il en cours ? ». */
-    const val CALL_CHECK_MS = 2_000L
+    private const val CALL_CHECK_MS = 2_000L
 
-    /** Mode musique : le silence après lequel le casque revient à la musique.
-     *  Assez long pour qu'une réponse enchaîne sans nouvelle bascule. */
-    const val IDLE_RELEASE_MS = 10_000L
+    /** [awaitOutputReady] : relecture de l'état du canal d'appel du casque. */
+    private const val SCO_POLL_MS = 50L
 
-    /** Mode musique : l'attente maximale du canal d'appel du casque avant le bip. */
-    const val SCO_WAIT_MS = 1_500L
-    const val SCO_POLL_MS = 50L
-    const val SCO_SETTLE_MS = 150L
+    /** Le casque ouvre sa voie audio juste après le lien : un court délai. */
+    private const val SCO_SETTLE_MS = 150L
+
+    @Volatile private var instance: AudioEngine? = null
+
+    /** Le moteur de l'app, créé au premier appel. */
+    @JvmStatic
+    fun shared(context: Context): AudioEngine =
+      instance ?: synchronized(this) {
+        instance ?: AudioEngine(context.applicationContext).also { instance = it }
+      }
   }
+
+  /**
+   * Où va la voix. Un casque ou des écouteurs branchés passent toujours avant
+   * le haut-parleur et l'écouteur.
+   */
+  enum class Route {
+    /** Casque, sinon le haut-parleur ; jamais l'écouteur. */
+    SPEAKER,
+
+    /** Casque, sinon l'écouteur, comme un appel téléphonique. */
+    EARPIECE,
+
+    /** Casque, sinon le haut-parleur : le bouton « haut-parleur » d'un appel. */
+    LOUDSPEAKER,
+  }
+
+  // ── Ce que l'app branche ──────────────────────────────────────────────────
+
+  /** Chaque trame encodée pendant l'émission, prête pour le réseau. */
+  @Volatile var onFrame: ((ByteArray) -> Unit)? = null
+
+  /** Vrai : un appel d'une autre app tient l'audio, tout est en pause.
+   *  Faux : l'audio est rendu, la réception a repris. */
+  @Volatile var onPause: ((Boolean) -> Unit)? = null
+
+  /**
+   * Un propriétaire natif tient le moteur (le moteur d'appel d'une app) : le
+   * module JavaScript n'y touche plus, et les appels des autres apps sont son
+   * affaire, pas celle du moteur.
+   */
+  @Volatile var reserved = false
+
+  private val routeListeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+  /**
+   * La sortie effective à chaque changement : `speaker`, `earpiece`,
+   * `headset`, `bluetooth`, ou `none` quand la sortie est rendue. De quoi
+   * éteindre l'écran contre la joue, par exemple : c'est à l'app de le faire.
+   */
+  fun addRouteListener(listener: (String) -> Unit) {
+    routeListeners.add(listener)
+  }
+
+  fun removeRouteListener(listener: (String) -> Unit) {
+    routeListeners.remove(listener)
+  }
+
+  /** La dernière sortie signalée. */
+  @Volatile var output: String = "none"
+    private set
+
+  val isListening: Boolean get() = listening
+  val isPlaying: Boolean get() = playing.get()
+  val isTransmitting: Boolean get() = capturing.get()
+  val isPaused: Boolean get() = paused
+
+  // ── L'état ────────────────────────────────────────────────────────────────
 
   private val capturing = AtomicBoolean(false)
   private val playing = AtomicBoolean(false)
@@ -73,6 +141,9 @@ internal class AudioEngine(
   private var record: AudioRecord? = null
   private var track: AudioTrack? = null
   private var effects = mutableListOf<android.media.audiofx.AudioEffect>()
+
+  /** Le gain logiciel, quand l'appareil n'a pas d'AGC (voir [SoftGain]). */
+  @Volatile private var softGain: SoftGain? = null
 
   private var captureThread: Thread? = null
   private var playbackThread: Thread? = null
@@ -85,33 +156,73 @@ internal class AudioEngine(
   /** La sortie choisie est un casque Bluetooth (API ≥ 31). */
   @Volatile private var routedBluetooth = false
 
-  /** La réception est ouverte : jouée, ou en pause pendant un appel. */
-  private var listening = false
+  @Volatile private var route = Route.SPEAKER
 
-  /**
-   * Un appel (téléphone, WhatsApp…) tient l'audio : la sortie est coupée, le
-   * micro aussi, et rien ne touche au routage de l'appel. Le haut-parleur ou le
-   * mode « communication » imposés ici en plein appel le dérouteraient.
-   */
+  /** La réception est ouverte : jouée, ou en pause pendant un appel. */
+  @Volatile private var listening = false
+
+  /** Plusieurs voix mélangées (le nombre), ou 0 pour un seul flux à la fois. */
+  @Volatile private var voices = 0
+
+  /** Un appel d'une autre app tient l'audio : sortie et micro coupés. */
   @Volatile private var paused = false
 
-  /**
-   * Mode « musique pendant le talkie », au choix du livreur.
-   *
-   * Par défaut la sortie (mode communication, casque en SCO) est tenue toute la
-   * session : le talkie est instantané, mais la musique et les vocaux passent
-   * par le canal d'appel du casque, en mono et plus bas. Activé, elle n'est
-   * tenue que pendant les échanges et rendue après [IDLE_RELEASE_MS] de silence.
-   */
-  @Volatile private var releaseWhenIdle = false
+  /** Se mettre en pause pendant l'appel d'une autre app. */
+  @Volatile private var pauseOnInterruption = true
 
-  /** Dernière trame reçue ou émise, annonce de parole comprise. */
+  /**
+   * La sortie (mode communication, casque en SCO) n'est tenue que pendant
+   * l'activité, et rendue après ce silence. 0 : tenue toute la session.
+   */
+  @Volatile private var releaseWhenIdleMs = 0L
+
+  /** Dernière trame reçue ou émise, annonce comprise ([prepare]). */
   @Volatile private var lastActivity = 0L
   private val wakePending = AtomicBoolean(false)
 
   private val main = Handler(Looper.getMainLooper())
 
-  // ── Les appels ────────────────────────────────────────────────────────────
+  // ── Réglages ──────────────────────────────────────────────────────────────
+
+  /** Choisit la sortie, en cours de session compris. */
+  @Synchronized
+  fun setRoute(value: Route) {
+    route = value
+    if (playing.get()) applyRouting()
+  }
+
+  /** Se mettre en pause, et reprendre seul, pendant l'appel d'une autre app. */
+  @Synchronized
+  fun setPauseOnInterruption(value: Boolean) {
+    pauseOnInterruption = value
+  }
+
+  /**
+   * Ne tenir la sortie que pendant l'activité : ouverte à la première trame
+   * reçue, à [prepare] ou à l'émission, rendue après [ms] de silence. Avec un
+   * casque Bluetooth, c'est ce qui le laisse revenir à la musique entre deux
+   * échanges. 0 : la sortie est tenue toute la session.
+   */
+  @Synchronized
+  fun setReleaseWhenIdle(ms: Long) {
+    if (releaseWhenIdleMs == ms) return
+    releaseWhenIdleMs = ms
+    touch()
+    // Repassé en sortie permanente : elle s'ouvre tout de suite.
+    if (ms == 0L && listening && !paused && !playing.get()) {
+      runCatching { startOutput() }.onFailure { Log.w(TAG, "sortie permanente", it) }
+    }
+  }
+
+  /** Ouvre la sortie maintenant, avant qu'une voix n'arrive (sortie tenue
+   *  seulement pendant l'activité). */
+  fun prepare() {
+    if (releaseWhenIdleMs == 0L || !listening || paused) return
+    touch()
+    wake()
+  }
+
+  // ── Les appels des autres apps ────────────────────────────────────────────
 
   /**
    * Un appel est-il en cours, chez une autre app ?
@@ -140,6 +251,9 @@ internal class AudioEngine(
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
       record?.activeRecordingConfiguration?.isClientSilenced == true
 
+  /** Les appels sont-ils à surveiller ? Pas quand un propriétaire natif s'en charge. */
+  private fun watchingCalls(): Boolean = pauseOnInterruption && !reserved
+
   /** Revu à chaque changement d'enregistrement chez n'importe quelle app, et
    *  toutes les deux secondes pour l'appel téléphonique, qui n'en signale pas. */
   private val recordingCallback = object : AudioManager.AudioRecordingCallback() {
@@ -158,47 +272,52 @@ internal class AudioEngine(
   @Synchronized
   private fun checkCall() {
     if (!listening) return
+    if (!watchingCalls()) {
+      // Plus surveillé (un propriétaire natif a pris le moteur) : une pause en
+      // cours n'a plus de raison d'être.
+      if (paused) resumeAfterCall()
+      return
+    }
     val busy = callActive() || captureSilenced()
     if (busy && !paused) {
       pauseForCall()
     } else if (!busy && paused) {
-      if (releaseWhenIdle) {
-        // Rien n'est rouvert : la sortie revient avec la prochaine voix, et le
-        // casque reste à la musique après l'appel.
-        setPaused(false)
-        return
-      }
-      runCatching { startOutput() }
-        .onSuccess { setPaused(false) }
-        .onFailure { Log.w(TAG, "reprise après l'appel", it) }
+      resumeAfterCall()
     }
   }
 
-  // ── Mode musique : la sortie le temps d'un échange ────────────────────────
-
-  @Synchronized
-  fun setReleaseWhenIdle(value: Boolean) {
-    if (releaseWhenIdle == value) return
-    releaseWhenIdle = value
-    touch()
-    // Repassé en mode instantané : la sortie redevient permanente tout de suite.
-    if (!value && listening && !paused && !playing.get()) {
-      runCatching { startOutput() }.onFailure { Log.w(TAG, "sortie permanente", it) }
+  private fun resumeAfterCall() {
+    if (releaseWhenIdleMs > 0) {
+      // Rien n'est rouvert : la sortie revient avec la prochaine activité, et
+      // le casque reste à la musique après l'appel.
+      setPaused(false)
+      return
     }
+    runCatching { startOutput() }
+      .onSuccess { setPaused(false) }
+      .onFailure { Log.w(TAG, "reprise après l'appel", it) }
   }
 
-  /** Une voix s'annonce : la sortie s'ouvre avant qu'elle n'arrive. */
-  fun prepare() {
-    if (!releaseWhenIdle || !listening || paused) return
-    touch()
-    wake()
+  private fun pauseForCall() {
+    stopCapture()
+    stopOutput(duringCall = true)
+    setPaused(true)
   }
+
+  private fun setPaused(value: Boolean) {
+    if (paused == value) return
+    paused = value
+    onPause?.invoke(value)
+  }
+
+  // ── La sortie tenue seulement pendant l'activité ──────────────────────────
 
   private fun touch() {
     lastActivity = SystemClock.elapsedRealtime()
   }
 
-  /** Appelé du fil JS : le travail part sur le fil principal, une fois par réveil. */
+  /** Appelé de n'importe quel fil : le travail part sur le fil principal, une
+   *  fois par réveil. */
   private fun wake() {
     if (playing.get() || !wakePending.compareAndSet(false, true)) return
     main.post {
@@ -210,7 +329,7 @@ internal class AudioEngine(
   @Synchronized
   private fun openOutput() {
     if (!listening || paused || playing.get()) return
-    if (callActive()) {
+    if (watchingCalls() && callActive()) {
       pauseForCall()
       return
     }
@@ -226,85 +345,85 @@ internal class AudioEngine(
 
   @Synchronized
   private fun releaseIfIdle() {
-    if (!releaseWhenIdle || !playing.get() || capturing.get() || paused) return
-    if (SystemClock.elapsedRealtime() - lastActivity < IDLE_RELEASE_MS) return
+    if (releaseWhenIdleMs == 0L || !playing.get() || capturing.get() || paused) return
+    if (SystemClock.elapsedRealtime() - lastActivity < releaseWhenIdleMs) return
     stopOutput(duringCall = false)
   }
 
   /**
-   * Le bip « vous pouvez parler », quand l'appui a dû ouvrir la sortie.
+   * Appelle [ready] sur le fil principal quand la sortie peut porter un son
+   * sans le perdre : tout de suite, sauf avec un casque Bluetooth dont le canal
+   * d'appel s'établit (au plus [timeoutMs]).
    *
-   * Avec un casque Bluetooth, il attend que le canal d'appel soit établi (au
-   * plus [SCO_WAIT_MS]) : c'est ce délai que le livreur ne doit pas remplir
-   * de paroles perdues. L'état est relu toutes les [SCO_POLL_MS] : la
-   * diffusion ACTION_SCO_AUDIO_STATE_UPDATED n'arrive qu'à startBluetoothSco,
-   * pas à setCommunicationDevice, et le bip partait alors au bout du délai.
+   * L'état est relu toutes les [SCO_POLL_MS] : la diffusion
+   * ACTION_SCO_AUDIO_STATE_UPDATED n'arrive qu'à startBluetoothSco, pas à
+   * setCommunicationDevice.
    */
-  private fun beepWhenReady() {
+  fun awaitOutputReady(timeoutMs: Long, ready: () -> Unit) {
     if (!routedBluetooth && !scoStarted) {
-      main.post { beep() }
+      main.post(ready)
       return
     }
 
     val start = SystemClock.elapsedRealtime()
-    val deadline = start + SCO_WAIT_MS
+    val deadline = start + timeoutMs
     main.post(object : Runnable {
       override fun run() {
-        if (!capturing.get()) return
         @Suppress("DEPRECATION")
-        val ready = runCatching { audio.isBluetoothScoOn }.getOrDefault(false)
-        if (ready || SystemClock.elapsedRealtime() >= deadline) {
-          Log.i(TAG, "bip : canal casque ${if (ready) "prêt" else "pas prêt"} après ${SystemClock.elapsedRealtime() - start} ms")
-        }
+        val sco = runCatching { audio.isBluetoothScoOn }.getOrDefault(false)
         when {
-          // Le casque ouvre sa voie audio juste après le lien : un court délai.
-          ready -> main.postDelayed({ if (capturing.get()) beep() }, SCO_SETTLE_MS)
-          SystemClock.elapsedRealtime() >= deadline -> beep()
+          sco -> {
+            Log.i(TAG, "canal casque prêt après ${SystemClock.elapsedRealtime() - start} ms")
+            main.postDelayed(ready, SCO_SETTLE_MS)
+          }
+          SystemClock.elapsedRealtime() >= deadline -> {
+            Log.i(TAG, "canal casque pas prêt après $timeoutMs ms")
+            ready()
+          }
           else -> main.postDelayed(this, SCO_POLL_MS)
         }
       }
     })
   }
 
-  private fun beep() {
-    runCatching {
-      val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, ToneGenerator.MAX_VOLUME)
-      tone.startTone(ToneGenerator.TONE_PROP_BEEP, 120)
-      main.postDelayed({ tone.release() }, 300)
+  /** Un bip court sur le canal de la voix, au volume des appels. */
+  fun playTone(durationMs: Int) {
+    main.post {
+      runCatching {
+        val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, ToneGenerator.MAX_VOLUME)
+        tone.startTone(ToneGenerator.TONE_PROP_BEEP, durationMs)
+        main.postDelayed({ tone.release() }, durationMs + 180L)
+      }
     }
-  }
-
-  private fun pauseForCall() {
-    stopCapture()
-    stopOutput(duringCall = true)
-    setPaused(true)
-  }
-
-  private fun setPaused(value: Boolean) {
-    if (paused == value) return
-    paused = value
-    onPause(value)
   }
 
   // ── Réception ─────────────────────────────────────────────────────────────
 
-  /** Ouvre la réception. Vrai si elle démarre en pause, un appel tenant l'audio. */
+  /**
+   * Ouvre la réception : un flux à la fois ([voices] = 0), ou jusqu'à
+   * [voices] (1 à 16) entendus ensemble, mélangés. Vrai si elle démarre en
+   * pause, un appel d'une autre app tenant l'audio.
+   */
   @Synchronized
-  fun startPlayback(targetMs: Int, maxMs: Int): Boolean {
+  fun startPlayback(targetMs: Int, maxMs: Int, voices: Int = 0): Boolean {
     if (listening) return paused
 
-    val code = GoulAudioNative.recvOpen(targetMs, maxMs)
-    if (code != 0) throw IllegalStateException("recvOpen: $code")
+    val code = synchronized(GoulAudioNative) {
+      if (voices > 0) GoulAudioNative.mixOpen(voices, targetMs, maxMs)
+      else GoulAudioNative.recvOpen(targetMs, maxMs)
+    }
+    if (code != 0) throw IllegalStateException(if (voices > 0) "mixOpen: $code" else "recvOpen: $code")
 
+    this.voices = voices
     listening = true
     runCatching { audio.registerAudioRecordingCallback(recordingCallback, main) }
     main.postDelayed(periodicCheck, CALL_CHECK_MS)
     main.postDelayed(idleCheck, 1_000L)
 
-    if (callActive()) {
+    if (watchingCalls() && callActive()) {
       setPaused(true)
-    } else if (releaseWhenIdle) {
-      // Mode musique : la sortie attend la première voix ou le premier appui.
+    } else if (releaseWhenIdleMs > 0) {
+      // La sortie attend la première activité.
     } else {
       try {
         startOutput()
@@ -331,9 +450,8 @@ internal class AudioEngine(
     val instance = AudioTrack.Builder()
       .setAudioAttributes(
         AudioAttributes.Builder()
-          // VOICE_COMMUNICATION rather than MEDIA: it routes to the earpiece
-          // or the speaker as a call would, follows the call volume, and ducks
-          // music instead of mixing with it.
+          // VOICE_COMMUNICATION rather than MEDIA: it routes as a call would,
+          // follows the call volume, and ducks music instead of mixing with it.
           .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
           .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
           .build()
@@ -352,205 +470,13 @@ internal class AudioEngine(
     track = instance
     playing.set(true)
     applyRouting()
-    // Registered after the first routing pass, and only for the life of the
-    // session: it is what catches earbuds connected once the app is already up.
-    runCatching { audio.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper())) }
+    // Only for the life of the output: it is what catches earbuds connected
+    // once the app is already up.
+    runCatching { audio.registerAudioDeviceCallback(deviceCallback, main) }
     instance.play()
 
     playbackThread = Thread({ playbackLoop(instance, frameSamples) }, "goul-playback").also {
       it.start()
-    }
-  }
-
-  /**
-   * Choisit la sortie : le casque du livreur d'abord, le haut-parleur sinon.
-   *
-   * `USAGE_VOICE_COMMUNICATION` gives the right volume curve and the right
-   * ducking, but it also tells Android this is a phone call — and a phone call
-   * goes to the earpiece. A phone in a handlebar mount has to be audible from
-   * an arm's length away, so the earpiece is never a route we want here.
-   *
-   * The order below is what a rider expects: something they put on their head
-   * wins, and the loudspeaker is the fallback. It is a *preference list* rather
-   * than a "replace the earpiece" rule, because that rule silently failed for
-   * Bluetooth — see [outputPreference].
-   */
-  private fun applyRouting() {
-    runCatching {
-      // Voice goes out over SCO/HFP, not A2DP, and that only exists in
-      // communication mode. Set before selecting: on some devices the mode
-      // change resets the current selection.
-      audio.mode = AudioManager.MODE_IN_COMMUNICATION
-
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        routeModern()
-      } else {
-        routeLegacy()
-      }
-    }
-  }
-
-  /**
-   * The output we want, best first.
-   *
-   * Bluetooth is listed at all because it used to be missing entirely, and the
-   * consequence was not "Bluetooth is ignored" but "the audio lands in the
-   * earpiece": with a headset connected over A2DP only, `communicationDevice`
-   * still reports the earpiece, so the old rule ("if it is the earpiece, take
-   * the speaker") fired, tried to select the speaker, and — without
-   * BLUETOOTH_CONNECT — silently failed, leaving the default in place.
-   *
-   * `TYPE_BUILTIN_EARPIECE` is deliberately absent: nobody holds a delivery
-   * radio to their ear.
-   */
-  private val outputPreference = buildList {
-    add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) add(AudioDeviceInfo.TYPE_HEARING_AID)
-    add(AudioDeviceInfo.TYPE_USB_HEADSET)
-    add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
-    add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
-    add(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
-  }
-
-  private fun isBluetooth(type: Int): Boolean =
-    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
-      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID)
-
-  /**
-   * Selecting a Bluetooth device needs BLUETOOTH_CONNECT since Android 12.
-   *
-   * Checked rather than assumed: without it `setCommunicationDevice` returns
-   * false, and the previous code discarded that return — which is precisely how
-   * a routing failure became an inaudible app instead of an error.
-   */
-  private fun mayUseBluetooth(): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-      ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
-      PackageManager.PERMISSION_GRANTED
-
-  @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
-  private fun routeModern() {
-    routedBluetooth = false
-    val available = audio.availableCommunicationDevices
-    val allowBluetooth = mayUseBluetooth()
-
-    if (!allowBluetooth) {
-      Log.w(TAG, "BLUETOOTH_CONNECT refusée : sortie casque Bluetooth indisponible")
-    }
-
-    // Walk the preference list and take the first one that actually selects.
-    // The return value matters: a device can be listed and still refuse, and
-    // falling through to the next candidate is what keeps the speaker as a
-    // floor rather than the earpiece.
-    for (type in outputPreference) {
-      if (isBluetooth(type) && !allowBluetooth) continue
-      val device = available.firstOrNull { it.type == type } ?: continue
-      if (audio.setCommunicationDevice(device)) {
-        routedBluetooth = isBluetooth(type)
-        Log.i(TAG, "sortie audio : ${describe(type)}")
-        return
-      }
-      Log.w(TAG, "sortie refusée par le système : ${describe(type)}")
-    }
-
-    // Nothing took. Worth a line of its own: this is the state that used to be
-    // silent, and it is the one where the rider hears the earpiece.
-    Log.e(
-      TAG,
-      "aucune sortie sélectionnée — disponibles : " +
-        available.joinToString { describe(it.type) }
-    )
-  }
-
-  private fun describe(type: Int): String = when (type) {
-    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth SCO"
-    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "haut-parleur"
-    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "écouteur"
-    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "casque filaire"
-    AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "écouteurs filaires"
-    AudioDeviceInfo.TYPE_USB_HEADSET -> "casque USB"
-    else -> when {
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-        type == AudioDeviceInfo.TYPE_BLE_HEADSET -> "casque BLE"
-      Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-        type == AudioDeviceInfo.TYPE_HEARING_AID -> "aide auditive"
-      else -> "type $type"
-    }
-  }
-
-  @Suppress("DEPRECATION")
-  private fun routeLegacy() {
-    val hasBluetooth = mayUseBluetooth() &&
-      audio.isBluetoothScoAvailableOffCall &&
-      audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-
-    if (hasBluetooth) {
-      // SCO is not implicit: without these two calls the headset stays on A2DP,
-      // which carries no microphone — so the phone's own mic would be picked up
-      // instead of the one next to the rider's mouth.
-      audio.startBluetoothSco()
-      audio.isBluetoothScoOn = true
-      scoStarted = true
-      audio.isSpeakerphoneOn = false
-      return
-    }
-
-    // A wired headset is already the route in communication mode; forcing the
-    // speaker would take it away from someone who chose it.
-    audio.isSpeakerphoneOn = !audio.isWiredHeadsetOn
-  }
-
-  /**
-   * Re-routes when a headset arrives or leaves mid-session.
-   *
-   * Routing used to be decided once, when playback started. A rider putting
-   * their earbuds in after opening the app — which is the normal order — got
-   * nothing, and had to restart the app to be heard.
-   */
-  private val deviceCallback = object : AudioDeviceCallback() {
-    override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) {
-      if (playing.get()) applyRouting()
-    }
-
-    override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) {
-      if (playing.get()) applyRouting()
-    }
-  }
-
-  /**
-   * Rend tout ce que l'app a demandé.
-   *
-   * Le mode est une demande par app : MODE_NORMAL retire la nôtre, et le
-   * téléphone suit alors celle d'un appel en cours s'il y en a un. Remettre
-   * « le mode d'avant » la gardait au contraire : lu pendant un vocal ou un
-   * appel WhatsApp, c'était MODE_IN_COMMUNICATION, et Livro le tenait ensuite
-   * pour toujours, casque coincé sur son canal d'appel.
-   *
-   * Pendant l'appel d'une autre app, le haut-parleur (avant Android 12) est le
-   * sien : il n'est pas touché.
-   */
-  private fun restoreRouting(duringCall: Boolean = false) {
-    runCatching {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        audio.clearCommunicationDevice()
-      } else if (!duringCall) {
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = false
-      }
-
-      if (scoStarted) {
-        @Suppress("DEPRECATION")
-        audio.isBluetoothScoOn = false
-        @Suppress("DEPRECATION")
-        audio.stopBluetoothSco()
-        scoStarted = false
-      }
-
-      audio.mode = AudioManager.MODE_NORMAL
-      routedBluetooth = false
     }
   }
 
@@ -559,10 +485,11 @@ internal class AudioEngine(
 
     val out = ShortArray(frameSamples)
     val silence = ShortArray(frameSamples)
+    val mixing = voices > 0
 
     while (playing.get()) {
       val samples = synchronized(GoulAudioNative) {
-        val n = GoulAudioNative.recvPull()
+        val n = if (mixing) GoulAudioNative.mixPull() else GoulAudioNative.recvPull()
         if (n > 0) {
           GoulAudioNative.pcm.position(0)
           GoulAudioNative.pcm.get(out, 0, n)
@@ -577,11 +504,11 @@ internal class AudioEngine(
     }
   }
 
-  /** Hands an arriving frame to the play-out buffer. */
+  /** Remet une trame reçue au tampon de lecture, ou au mélange. */
   fun receive(frame: ByteArray) {
-    if (releaseWhenIdle) {
-      // Mise en tampon même sortie fermée : elle s'ouvre, et le tampon garde le
-      // début de la phrase le temps que le casque bascule.
+    if (releaseWhenIdleMs > 0) {
+      // Mise en tampon même sortie fermée : elle s'ouvre, et le tampon garde
+      // le début de la phrase le temps que le casque bascule.
       if (!listening || paused) return
       touch()
       wake()
@@ -591,19 +518,40 @@ internal class AudioEngine(
     synchronized(GoulAudioNative) {
       GoulAudioNative.frame.position(0)
       GoulAudioNative.frame.put(frame)
-      GoulAudioNative.recvPush(frame.size)
+      if (voices > 0) GoulAudioNative.mixPush(frame.size) else GoulAudioNative.recvPush(frame.size)
     }
   }
 
-  fun endStream() {
-    if (playing.get() || (releaseWhenIdle && listening)) {
-      synchronized(GoulAudioNative) { GoulAudioNative.recvEndStream() }
+  /**
+   * La transmission est finie ; ce qui reste joue jusqu'au bout. En mélange,
+   * [streamId] dit laquelle (null : toutes).
+   */
+  fun endStream(streamId: Int? = null) {
+    if (!listening) return
+    synchronized(GoulAudioNative) {
+      when {
+        voices == 0 -> GoulAudioNative.recvEndStream()
+        streamId == null -> GoulAudioNative.mixEndAll()
+        else -> GoulAudioNative.mixEndStream(streamId)
+      }
     }
   }
 
+  /** En mélange : les flux entendus dans la dernière trame jouée (leurs bits). */
+  fun speakers(): IntArray {
+    if (!listening || voices == 0) return IntArray(0)
+    val out = IntArray(16)
+    val n = synchronized(GoulAudioNative) { GoulAudioNative.mixSpeakers(out) }
+    return if (n > 0) out.copyOf(n) else IntArray(0)
+  }
+
+  /** received, played, droppedLate, droppedFull, underruns, concealed. */
   fun stats(): IntArray {
     val out = IntArray(6)
-    synchronized(GoulAudioNative) { GoulAudioNative.recvStats(out) }
+    if (!listening) return out
+    synchronized(GoulAudioNative) {
+      if (voices > 0) GoulAudioNative.mixStats(out) else GoulAudioNative.recvStats(out)
+    }
     return out
   }
 
@@ -634,29 +582,240 @@ internal class AudioEngine(
 
     val duringCall = callActive()
     stopOutput(duringCall)
-    // En pause, la sortie était déjà fermée : rien n'est encore demandé, mais
-    // un reste éventuel est rendu quand même.
+    // En pause, la sortie était déjà fermée : un reste éventuel est rendu.
     restoreRouting(duringCall)
 
-    synchronized(GoulAudioNative) { GoulAudioNative.recvClose() }
+    synchronized(GoulAudioNative) {
+      if (voices > 0) GoulAudioNative.mixClose() else GoulAudioNative.recvClose()
+    }
+    voices = 0
+  }
+
+  // ── Le routage ────────────────────────────────────────────────────────────
+
+  /**
+   * Choisit la sortie selon [route].
+   *
+   * It is a *preference list* rather than a single "pick this device" rule,
+   * because that rule silently failed for Bluetooth — see [outputPreference].
+   */
+  private fun applyRouting() {
+    runCatching {
+      // Voice goes out over SCO/HFP, not A2DP, and that only exists in
+      // communication mode. Set before selecting: on some devices the mode
+      // change resets the current selection.
+      audio.mode = AudioManager.MODE_IN_COMMUNICATION
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        routeModern()
+      } else {
+        routeLegacy()
+      }
+    }
+  }
+
+  /**
+   * The output we want, best first.
+   *
+   * Bluetooth is listed explicitly because, with a headset connected over A2DP
+   * only, `communicationDevice` still reports the earpiece; without
+   * BLUETOOTH_CONNECT selecting it silently fails, which is why every
+   * candidate's return value is checked and the next one tried.
+   */
+  private fun outputPreference(route: Route) = buildList {
+    // Un casque passe toujours devant, LOUDSPEAKER compris (comme sur iOS) :
+    // celui qui l'a branché veut l'entendre dedans.
+    add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) add(AudioDeviceInfo.TYPE_HEARING_AID)
+    add(AudioDeviceInfo.TYPE_USB_HEADSET)
+    add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+    add(AudioDeviceInfo.TYPE_WIRED_HEADPHONES)
+    // EARPIECE : l'écouteur avant le haut-parleur, comme un appel normal.
+    // SPEAKER et LOUDSPEAKER : jamais l'écouteur.
+    if (route == Route.EARPIECE) add(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE)
+    add(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+  }
+
+  private fun isBluetooth(type: Int): Boolean =
+    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
+      (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID)
+
+  private fun outputName(type: Int): String = when {
+    isBluetooth(type) -> "bluetooth"
+    type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+    type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "earpiece"
+    else -> "headset"
+  }
+
+  /**
+   * Selecting a Bluetooth device needs BLUETOOTH_CONNECT since Android 12.
+   *
+   * Checked rather than assumed: without it `setCommunicationDevice` returns
+   * false, and discarding that return is how a routing failure became an
+   * inaudible app instead of an error.
+   */
+  private fun mayUseBluetooth(): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+      ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+      PackageManager.PERMISSION_GRANTED
+
+  @androidx.annotation.RequiresApi(Build.VERSION_CODES.S)
+  private fun routeModern() {
+    routedBluetooth = false
+    val available = audio.availableCommunicationDevices
+    val allowBluetooth = mayUseBluetooth()
+
+    if (!allowBluetooth) {
+      Log.w(TAG, "BLUETOOTH_CONNECT refusée : sortie casque Bluetooth indisponible")
+    }
+
+    // Walk the preference list and take the first one that actually selects.
+    for (type in outputPreference(route)) {
+      if (isBluetooth(type) && !allowBluetooth) continue
+      val device = available.firstOrNull { it.type == type } ?: continue
+      if (audio.setCommunicationDevice(device)) {
+        routedBluetooth = isBluetooth(type)
+        Log.i(TAG, "sortie audio : ${describe(type)}")
+        report(outputName(type))
+        return
+      }
+      Log.w(TAG, "sortie refusée par le système : ${describe(type)}")
+    }
+
+    Log.e(
+      TAG,
+      "aucune sortie sélectionnée — disponibles : " +
+        available.joinToString { describe(it.type) }
+    )
+    audio.communicationDevice?.let { report(outputName(it.type)) }
+  }
+
+  private fun describe(type: Int): String = when (type) {
+    AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth SCO"
+    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "haut-parleur"
+    AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "écouteur"
+    AudioDeviceInfo.TYPE_WIRED_HEADSET -> "casque filaire"
+    AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "écouteurs filaires"
+    AudioDeviceInfo.TYPE_USB_HEADSET -> "casque USB"
+    else -> when {
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+        type == AudioDeviceInfo.TYPE_BLE_HEADSET -> "casque BLE"
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+        type == AudioDeviceInfo.TYPE_HEARING_AID -> "aide auditive"
+      else -> "type $type"
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun routeLegacy() {
+    val hasBluetooth = mayUseBluetooth() &&
+      audio.isBluetoothScoAvailableOffCall &&
+      audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+
+    if (hasBluetooth) {
+      // SCO is not implicit: without these two calls the headset stays on A2DP,
+      // which carries no microphone — the phone's own mic would be picked up.
+      audio.startBluetoothSco()
+      audio.isBluetoothScoOn = true
+      scoStarted = true
+      audio.isSpeakerphoneOn = false
+      report("bluetooth")
+      return
+    }
+
+    val wired = audio.isWiredHeadsetOn
+    if (route != Route.EARPIECE) {
+      // A wired headset is already the route in communication mode; forcing
+      // the speaker would take it away from someone who chose it.
+      audio.isSpeakerphoneOn = !wired
+      report(if (wired) "headset" else "speaker")
+    } else {
+      // L'écouteur, ou le casque filaire : la route par défaut du mode
+      // communication.
+      audio.isSpeakerphoneOn = false
+      report(if (wired) "headset" else "earpiece")
+    }
+  }
+
+  private fun report(value: String) {
+    if (output == value) return
+    output = value
+    routeListeners.forEach { runCatching { it(value) } }
+  }
+
+  /** Re-routes when a headset arrives or leaves mid-session. */
+  private val deviceCallback = object : AudioDeviceCallback() {
+    override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) {
+      if (playing.get()) applyRouting()
+    }
+
+    override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) {
+      if (playing.get()) applyRouting()
+    }
+  }
+
+  /**
+   * Rend tout ce que l'app a demandé.
+   *
+   * Le mode est une demande par app : MODE_NORMAL retire la nôtre, et le
+   * téléphone suit alors celle d'un appel en cours s'il y en a un. Remettre
+   * « le mode d'avant » la gardait au contraire : lu pendant l'appel d'une
+   * autre app, c'était MODE_IN_COMMUNICATION, tenu ensuite pour toujours,
+   * casque coincé sur son canal d'appel.
+   *
+   * Pendant l'appel d'une autre app, le haut-parleur (avant Android 12) est le
+   * sien : il n'est pas touché.
+   */
+  private fun restoreRouting(duringCall: Boolean = false) {
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        audio.clearCommunicationDevice()
+      } else if (!duringCall) {
+        @Suppress("DEPRECATION")
+        audio.isSpeakerphoneOn = false
+      }
+
+      if (scoStarted) {
+        @Suppress("DEPRECATION")
+        audio.isBluetoothScoOn = false
+        @Suppress("DEPRECATION")
+        audio.stopBluetoothSco()
+        scoStarted = false
+      }
+
+      audio.mode = AudioManager.MODE_NORMAL
+      routedBluetooth = false
+    }
+    report("none")
   }
 
   // ── Émission ──────────────────────────────────────────────────────────────
 
+  /**
+   * Ouvre le micro et produit des trames ([onFrame]). Vrai si la sortie a dû
+   * s'ouvrir pour l'occasion (sortie tenue seulement pendant l'activité) : de
+   * quoi attendre le casque ([awaitOutputReady]) avant un bip, par exemple.
+   *
+   * Refuse ([AudioBusyException]) si un appel d'une autre app tient l'audio.
+   */
   @Synchronized
-  fun startCapture(streamId: Int, bitrate: Int) {
-    if (capturing.get()) return
+  fun startCapture(streamId: Int, bitrate: Int): Boolean {
+    if (capturing.get()) return false
 
-    // Un appel tient l'audio : pas de micro, et le JS rend la parole.
-    if (paused) throw AudioBusyException()
-    if (callActive()) {
-      pauseForCall()
-      throw AudioBusyException()
+    if (watchingCalls()) {
+      if (paused) throw AudioBusyException()
+      if (callActive()) {
+        pauseForCall()
+        throw AudioBusyException()
+      }
     }
 
-    // Mode musique : le micro du casque n'existe qu'en SCO, ouvert avec la sortie.
+    // Le micro du casque n'existe qu'en SCO, ouvert avec la sortie.
     var opened = false
-    if (releaseWhenIdle) {
+    if (releaseWhenIdleMs > 0 && listening) {
       touch()
       if (!playing.get()) {
         startOutput()
@@ -664,7 +823,7 @@ internal class AudioEngine(
       }
     }
 
-    val code = GoulAudioNative.sendOpen(streamId, bitrate)
+    val code = synchronized(GoulAudioNative) { GoulAudioNative.sendOpen(streamId, bitrate) }
     if (code != 0) throw IllegalStateException("sendOpen: $code")
 
     val frameSamples = GoulAudioNative.frameSamples
@@ -675,10 +834,15 @@ internal class AudioEngine(
     )
     val bufferBytes = maxOf(minimum, frameSamples * 2 * BUFFER_FRAMES)
 
+    // La voie « appel » de la plateforme : réglée pour la voix, avec son
+    // annulation d'écho et son AGC. Une exception : sans sortie ouverte (un
+    // vocal) sur un appareil sans AGC. Rien ne joue, il n'y a pas d'écho, et
+    // cette voie y réduit au silence la voix captée à distance (Samsung) : le
+    // micro brut, et notre gain.
+    val source = if (playing.get() || AutomaticGainControl.isAvailable()) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+      else MediaRecorder.AudioSource.MIC
     val instance = AudioRecord(
-      // The platform's voice capture path: tuned for speech, and the source
-      // the OS attaches its own echo cancellation to.
-      MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+      source,
       GoulAudioNative.sampleRate,
       AudioFormat.CHANNEL_IN_MONO,
       AudioFormat.ENCODING_PCM_16BIT,
@@ -687,11 +851,20 @@ internal class AudioEngine(
 
     if (instance.state != AudioRecord.STATE_INITIALIZED) {
       instance.release()
-      GoulAudioNative.sendClose()
+      synchronized(GoulAudioNative) { GoulAudioNative.sendClose() }
       throw IllegalStateException("Le micro n’a pas pu être ouvert.")
     }
 
     attachEffects(instance.audioSessionId)
+
+    // Sans sortie ouverte (un vocal, sans écoute), le canal d'appel d'un casque
+    // Bluetooth n'est pas établi : son micro ne donnerait que du silence. Le
+    // micro du téléphone, explicitement. Avec la sortie, le micro suit la route.
+    if (!playing.get()) {
+      audio.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        ?.let { runCatching { instance.setPreferredDevice(it) } }
+    }
 
     record = instance
     instance.startRecording()
@@ -702,18 +875,17 @@ internal class AudioEngine(
     }
 
     // Ouvert, mais réduit au silence par l'appel d'une autre app.
-    if (captureSilenced()) {
+    if (watchingCalls() && captureSilenced()) {
       pauseForCall()
       throw AudioBusyException()
     }
 
-    if (opened) beepWhenReady()
+    return opened
   }
 
   /**
-   * The platform's own DSP, where the device provides it. Availability varies
-   * by manufacturer, which is why each is checked rather than assumed — and
-   * why a failure here is not fatal: worse audio beats no audio.
+   * The platform's own DSP, where the device provides it. A failure here is
+   * not fatal: worse audio beats no audio.
    */
   private fun attachEffects(sessionId: Int) {
     runCatching {
@@ -727,6 +899,7 @@ internal class AudioEngine(
         AutomaticGainControl.create(sessionId)?.also { it.enabled = true; effects.add(it) }
       }
     }
+    softGain = if (effects.any { it is AutomaticGainControl }) null else SoftGain()
   }
 
   private fun captureLoop(instance: AudioRecord, frameSamples: Int) {
@@ -736,14 +909,16 @@ internal class AudioEngine(
     var filled = 0
 
     while (capturing.get()) {
-      // AudioRecord returns what it has; a short read is normal and the
-      // remainder is carried to the next pass rather than padded with silence.
+      // A short read is normal; the remainder is carried to the next pass
+      // rather than padded with silence.
       val read = instance.read(pending, filled, frameSamples - filled)
       if (read <= 0) continue
 
       filled += read
       if (filled < frameSamples) continue
       filled = 0
+
+      softGain?.process(pending)
 
       val frame = synchronized(GoulAudioNative) {
         GoulAudioNative.pcm.position(0)
@@ -758,14 +933,14 @@ internal class AudioEngine(
         }
       }
 
-      if (frame != null) onFrame(frame)
+      if (frame != null) onFrame?.invoke(frame)
     }
   }
 
   @Synchronized
   fun stopCapture() {
     if (!capturing.getAndSet(false)) return
-    // Le silence se compte depuis le relâchement.
+    // Le silence se compte depuis la fin de l'émission.
     touch()
 
     captureThread?.join(500)
@@ -787,6 +962,6 @@ internal class AudioEngine(
   }
 }
 
-/** Un appel tient l'audio. Le JS le reconnaît à son code, pas à son texte. */
-internal class AudioBusyException :
-  CodedException("ERR_AUDIO_BUSY", "L’audio est pris par un appel.", null)
+/** Un appel d'une autre app tient l'audio. Reconnu à son code, pas à son texte. */
+class AudioBusyException :
+  expo.modules.kotlin.exception.CodedException("ERR_AUDIO_BUSY", "L’audio est pris par un appel.", null)

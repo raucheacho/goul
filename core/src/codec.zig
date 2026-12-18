@@ -10,8 +10,8 @@ const std = @import("std");
 const c = @import("opus_c");
 
 /// 48 kHz mono. Opus is happiest at 48k and resampling on a phone to save
-/// bandwidth we do not need would cost quality we do need — the rider is on a
-/// motorbike, in traffic.
+/// bandwidth we do not need would cost quality we do need — on a call as on a
+/// push-to-talk channel, the speaker may be on a motorbike, in traffic.
 pub const sample_rate: i32 = 48_000;
 pub const channels: i32 = 1;
 
@@ -68,7 +68,8 @@ pub const Encoder = struct {
         try check(c.opus_encoder_init(handle, sample_rate, channels, c.OPUS_APPLICATION_VOIP));
 
         // VOIP already tunes for speech. What follows are the decisions that
-        // belong to a delivery radio rather than to a general audio app.
+        // belong to voice over a mobile link — a call or a push-to-talk
+        // channel — rather than to a general audio app.
         //
         // Constrained VBR. Measured at 24 kbit/s, average bytes per 20 ms
         // frame over 40 frames:
@@ -81,9 +82,10 @@ pub const Encoder = struct {
         // Two things worth stating because they are not what one expects.
         //
         // The saving is not on speech — 60 to 57 is noise. It is on *silence*,
-        // which halves, and on a push-to-talk channel silence is most of the
-        // airtime: the pauses inside a sentence, the moment before releasing
-        // the button. With DTX on top, a sustained silence falls to one byte.
+        // which halves, and silence is most of the airtime: on a call, while
+        // the other person speaks; on a push-to-talk channel, the pauses
+        // inside a sentence, the moment before releasing the button. With DTX
+        // on top, a sustained silence falls to one byte.
         //
         // And the constraint costs nothing measurable, so it stays. It bounds
         // the peaks, which is free insurance on a link that is already
@@ -93,7 +95,8 @@ pub const Encoder = struct {
         _ = c.opus_encoder_ctl(handle, c.OPUS_SET_VBR_CONSTRAINT_REQUEST, @as(i32, 1));
 
         // Inband FEC lets the decoder rebuild a frame the server dropped from
-        // the next one; DTX makes holding the button in silence nearly free.
+        // the next one (`Decoder.recover`, called by the play-out buffer);
+        // DTX makes silence — on a call or with the button held — nearly free.
         _ = c.opus_encoder_ctl(handle, c.OPUS_SET_INBAND_FEC_REQUEST, @as(i32, 1));
         _ = c.opus_encoder_ctl(handle, c.OPUS_SET_PACKET_LOSS_PERC_REQUEST, @as(i32, 5));
         _ = c.opus_encoder_ctl(handle, c.OPUS_SET_DTX_REQUEST, @as(i32, 1));
@@ -159,6 +162,13 @@ pub const Decoder = struct {
         return @intCast(samples);
     }
 
+    /// Forgets the previous stream. Called when a decoder passes from one
+    /// talker to another, so the first frame of the new voice is not shaped by
+    /// the last words of the old one.
+    pub fn reset(self: *Decoder) void {
+        _ = c.opus_decoder_ctl(self.handle, c.OPUS_RESET_STATE);
+    }
+
     /// Invents one frame to cover a gap. Opus reconstructs the shape of the
     /// missing speech from what came before, which is far less jarring than
     /// the click that inserting silence produces.
@@ -172,6 +182,27 @@ pub const Decoder = struct {
             pcm.ptr,
             @intCast(frame_size),
             0,
+        );
+        try check(samples);
+        return @intCast(samples);
+    }
+
+    /// Rebuilds the frame *before* `next_packet` from the forward error
+    /// correction the encoder tucked into it (`OPUS_SET_INBAND_FEC`). That is
+    /// what the encoder spends those bits for: without this call they were
+    /// paid for on every frame and never used. When the packet carries no FEC
+    /// — silence, DTX — Opus falls back to plain concealment by itself.
+    pub fn recover(self: *Decoder, next_packet: []const u8, pcm: []i16) Error!usize {
+        if (pcm.len < frame_size) return error.BufferTooSmall;
+
+        const samples = c.opus_decode(
+            self.handle,
+            next_packet.ptr,
+            @intCast(next_packet.len),
+            pcm.ptr,
+            // Exactly the duration of the missing frame, as libopus requires.
+            @intCast(frame_size),
+            1,
         );
         try check(samples);
         return @intCast(samples);
@@ -270,7 +301,7 @@ test "le VBR fait payer la parole et pas le silence" {
 
     // Le rapport, pas la taille : les octets exacts sont un détail
     // d'implémentation d'Opus. Ce qui doit rester vrai, et ce qui fait la
-    // facture de bande passante sur un canal de push-to-talk, c'est que le
+    // facture de bande passante, en appel comme en talkie, c'est que le
     // silence coûte une fraction de la parole — parce que le silence, c'est
     // l'essentiel du temps d'antenne.
     try testing.expect(silence * 3 < speech);
@@ -278,4 +309,32 @@ test "le VBR fait payer la parole et pas le silence" {
     // 60 octets, c'est ce qu'un CBR à 24 kbit/s facturerait pour cette trame.
     // Le VBR doit rester en dessous, même si l'écart sur la parole est mince.
     try testing.expect(speech <= 60);
+}
+
+test "le FEC du paquet suivant rebâtit une trame perdue" {
+    var encoder = try Encoder.init(testing.allocator, 24000);
+    defer encoder.deinit();
+    var decoder = try Decoder.init(testing.allocator);
+    defer decoder.deinit();
+
+    var phase: f32 = 0;
+    var originals: [20][frame_size]i16 = undefined;
+    var packets: [20][1024]u8 = undefined;
+    var lengths: [20]usize = undefined;
+    for (0..20) |i| {
+        tone(&originals[i], &phase);
+        lengths[i] = (try encoder.encode(&originals[i], &packets[i])).len;
+    }
+
+    // Les dix premières trames passent ; la onzième est perdue.
+    var out: [frame_size]i16 = undefined;
+    for (0..10) |i| _ = try decoder.decode(packets[i][0..lengths[i]], &out);
+
+    var rebuilt: [frame_size]i16 = undefined;
+    try testing.expectEqual(frame_size, try decoder.recover(packets[11][0..lengths[11]], &rebuilt));
+
+    // Du son, pas un trou : la trame rebâtie porte la voix.
+    var energy: f64 = 0;
+    for (rebuilt) |s| energy += @as(f64, @floatFromInt(s)) * @as(f64, @floatFromInt(s));
+    try testing.expect(energy / frame_size > 1e5);
 }

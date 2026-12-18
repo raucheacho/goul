@@ -3,14 +3,18 @@
 Goul's audio core: the wire framing, the Opus codec and the jitter buffer,
 written once and compiled for the phone **and** the browser.
 
-That is the whole point of this package. The dispatch console and the
-courier's app cannot disagree on how a stream decodes if they run the same
-code.
+It carries voice for **calls** (Phono) and for **push-to-talk** (Goul,
+Livro). The core does not know which: it carries *transmissions* — one call,
+or one press of the button — each with its own stream id.
+
+That is the whole point of this package. A phone and a browser, a caller and
+the person called, cannot disagree on how a stream decodes if they run the
+same code.
 
 ## Commands
 
     make test                   # everything below, on your machine
-    zig build test              # 48 core tests — no device, no network
+    zig build test              # 62 core tests — no device, no network
     zig build wasm              # web console -> zig-out/wasm/goul-audio.wasm
     node --test js/             # 10 tests of the module as the browser loads it
 
@@ -21,7 +25,7 @@ code.
     ./tools/make-xcframework.sh
 
 `zig build test` needs no phone, no emulator and no network: a dropout, a
-burst, a courier cut off mid-word are all reproducible in a few milliseconds.
+burst, a caller cut off mid-word are all reproducible in a few milliseconds.
 
 `js/compat.test.mjs` compares the module built here with the binary that was
 in service before this repository (`testdata/goul-audio-0.1.0.wasm`): same
@@ -60,12 +64,21 @@ unversioned triples outright, so the NDK is pinned to 28.2.
 
 Replaying a delay at higher speed gives that cartoon voice, and it never
 catches up anyway: words take the same time to be said. Dropping loses a
-fraction of a second and stays live. On a radio, being on time beats being
-complete.
+fraction of a second and stays live. On a call as on a radio, being on time
+beats being complete.
+
+What a gap gets instead of silence:
+
+- **a frame the server dropped** is rebuilt where it was: the last missing
+  frame from the forward error correction (FEC) carried by the packet after
+  it, the ones before by Opus concealment, one 20 ms at a time on the clock;
+- **the end of a transmission** always plays out, even below the start-up
+  target: the last word of a sentence is never left in the buffer.
 
 ## The ABI
 
-Eleven functions, no structs, no callbacks — what every FFI can handle.
+Fifteen functions (listed once, in `build.zig`), no structs, no callbacks —
+what every FFI can handle.
 
 The asymmetry between the two directions is deliberate: **encoding is
 synchronous** (the microphone knows when it has 20 ms), **decoding is
@@ -97,8 +110,9 @@ At a requested 24 kbit/s, average bytes per 20 ms frame over 40 frames:
 | Unconstrained VBR | 57 (22 kbit/s) | 9 |
 
 The VBR gain is **not** on speech — 60 versus 57 is noise. It is on silence,
-which is halved, and on a push-to-talk channel silence is most of the airtime:
-the pauses within a sentence, the instant before releasing the button. With
+which is halved, and silence is most of the airtime: on a call, while the
+other person speaks and between sentences; on a push-to-talk channel, the
+pauses within a sentence and the instant before releasing the button. With
 DTX on top, a lasting silence drops to a single byte.
 
 The constraint costs nothing measurable, so it stays: it bounds the peaks,

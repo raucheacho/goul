@@ -13,12 +13,13 @@
 //!
 //! Playing a backlog at speed is what makes audio sound sped-up and chipmunky,
 //! and it never actually catches up because the words still take as long to
-//! say. Dropping loses a fraction of a second and stays live. On a radio,
-//! being current beats being complete.
+//! say. Dropping loses a fraction of a second and stays live. On a call as on
+//! a push-to-talk channel, being current beats being complete.
 //!
 //! The buffer holds *encoded* frames, not decoded audio: an Opus packet is a
-//! tenth the size of its PCM, and decoding at pull time is what lets an
-//! underrun ask the codec to conceal the gap instead of splicing silence in.
+//! tenth the size of its PCM, and decoding at pull time is what lets a gap be
+//! rebuilt by the codec — from the next packet's FEC copy, or by concealment —
+//! instead of splicing silence in.
 
 const std = @import("std");
 const frame_mod = @import("frame.zig");
@@ -27,10 +28,14 @@ const frame_mod = @import("frame.zig");
 /// as a constant is what turns "how many frames are queued" into milliseconds.
 pub const frame_ms: u32 = 20;
 
+/// Above this many missing frames, a gap is not a gap but a resynchronisation:
+/// concealing seconds of audio would just be noise.
+pub const max_concealed_gap: u16 = 10;
+
 pub const Config = struct {
     /// How much audio to gather before playback starts. Too low and the first
-    /// hiccup underruns; too high and the radio feels laggy. Six frames is a
-    /// compromise that survives a typical mobile stall.
+    /// hiccup underruns; too high and the conversation feels laggy. Six frames
+    /// is a compromise that survives a typical mobile stall.
     target_ms: u32 = 120,
 
     /// Above this we are no longer buffering, we are behind. Frames get
@@ -47,14 +52,22 @@ pub const PullResult = union(enum) {
     silence,
     /// Play this Opus packet.
     frame: []const u8,
-    /// A gap the sender never sent. Ask the decoder to conceal `count`
-    /// frames — Opus does this far better than inserting silence.
-    conceal: u16,
+    /// One frame the sender never got to us. Ask the decoder to invent it —
+    /// Opus does this far better than inserting silence.
+    conceal,
+    /// The last frame of a gap, rebuilt from the forward error correction
+    /// carried by this packet — the one that follows the gap. The packet stays
+    /// queued: the next pull plays it as a normal frame.
+    recover: []const u8,
 };
 
 const Slot = struct {
     seq: u16,
     len: u16,
+    /// Frames missing just before this one. Kept on the frame rather than on
+    /// the buffer, so the hole is filled where it is in the stream, after the
+    /// frames already queued — not ahead of them.
+    gap: u16,
     bytes: [frame_mod.max_payload]u8,
 };
 
@@ -65,8 +78,12 @@ pub const Buffer = struct {
     head: u16 = 0,
     count: u16 = 0,
 
-    /// The press we are currently playing. Null between transmissions.
+    /// The transmission we are currently playing: one press of the button on a
+    /// push-to-talk channel, one call on a call. Null before the first frame.
     stream_id: ?u32 = null,
+    /// The sender said this transmission is over. What is queued still plays,
+    /// even under `target_ms`, and running dry is then the end, not an underrun.
+    ended: bool = false,
     /// Sequence of the last frame accepted, to spot gaps.
     last_seq: u16 = 0,
     /// Whether `last_seq` means anything yet for the current stream. Gap
@@ -74,11 +91,9 @@ pub const Buffer = struct {
     started: bool = false,
     /// False until `target_ms` has accumulated; playback holds off until then.
     playing: bool = false,
-    /// Concealment owed to the decoder before the next real frame.
-    pending_conceal: u16 = 0,
 
     /// Counters, kept because the only honest way to tune `target_ms` is to
-    /// look at what a real shift on a real network actually did.
+    /// look at what a real day on a real network actually did.
     stats: Stats = .{},
 
     pub const Stats = struct {
@@ -87,6 +102,7 @@ pub const Buffer = struct {
         dropped_late: u32 = 0,
         dropped_full: u32 = 0,
         underruns: u32 = 0,
+        /// Frames rebuilt to cover a gap, by concealment or from FEC.
         concealed: u32 = 0,
     };
 
@@ -110,7 +126,7 @@ pub const Buffer = struct {
     pub fn push(self: *Buffer, f: frame_mod.Frame) void {
         self.stats.received += 1;
 
-        // A different press: whatever is queued belongs to the previous
+        // A different transmission: whatever is queued belongs to the previous
         // talker and must not be played over the new one.
         if (self.stream_id) |current| {
             if (current != f.stream_id) self.resetTo(f.stream_id);
@@ -118,17 +134,14 @@ pub const Buffer = struct {
             self.resetTo(f.stream_id);
         }
 
+        var gap: u16 = 0;
         if (self.started) {
-            const gap = frame_mod.distance(self.last_seq, f.seq);
+            const distance = frame_mod.distance(self.last_seq, f.seq);
             // 0 is a duplicate; anything above 1 means the server dropped
             // frames in between — under its rate limit, typically.
-            if (gap == 0) return;
-            if (gap > 1) {
-                const missing = gap - 1;
-                // A very large gap is not a gap, it is a resynchronisation.
-                // Concealing seconds of audio would just be noise.
-                self.pending_conceal +|= if (missing > 10) 0 else missing;
-            }
+            if (distance == 0) return;
+            const missing = distance - 1;
+            gap = if (missing > max_concealed_gap) 0 else missing;
         }
         self.last_seq = f.seq;
         self.started = true;
@@ -141,17 +154,21 @@ pub const Buffer = struct {
         const slot = &self.slots[(self.head + self.count) % self.config.capacity];
         slot.seq = f.seq;
         slot.len = @intCast(f.payload.len);
+        slot.gap = gap;
         @memcpy(slot.bytes[0..f.payload.len], f.payload);
         self.count += 1;
 
         // The burst case. Drop from the *front*: those are the oldest words,
-        // and on a live radio the newest ones are the ones worth keeping.
+        // and live, the newest ones are the ones worth keeping.
         while (self.bufferedMs() > self.config.max_ms) {
             self.dropOldest();
             self.stats.dropped_late += 1;
         }
 
-        if (!self.playing and self.bufferedMs() >= self.config.target_ms) {
+        // A frame arriving after the end was announced is the tail of the
+        // sentence, late: it plays now rather than waiting for a target that
+        // will never be reached.
+        if (!self.playing and (self.ended or self.bufferedMs() >= self.config.target_ms)) {
             self.playing = true;
         }
     }
@@ -159,24 +176,28 @@ pub const Buffer = struct {
     /// Asks for the next 20 ms to play. Called on the audio clock, so it must
     /// always answer immediately and never block.
     pub fn pull(self: *Buffer) PullResult {
-        if (self.pending_conceal > 0) {
-            const n = self.pending_conceal;
-            self.pending_conceal = 0;
-            self.stats.concealed += n;
-            return .{ .conceal = n };
-        }
-
         if (!self.playing) return .silence;
 
         if (self.count == 0) {
-            // Underrun. Go back to filling rather than stuttering one frame at
-            // a time — a single rebuffer is less unpleasant than a rattle.
+            // Go back to filling rather than stuttering one frame at a time —
+            // a single rebuffer is less unpleasant than a rattle. After the end
+            // of a transmission this is simply the end, not an underrun.
             self.playing = false;
-            self.stats.underruns += 1;
+            if (!self.ended) self.stats.underruns += 1;
             return .silence;
         }
 
         const slot = &self.slots[self.head];
+
+        // A hole before this frame: fill it one 20 ms at a time, on the clock.
+        // The last missing frame has its FEC copy inside this very packet.
+        if (slot.gap > 0) {
+            slot.gap -= 1;
+            self.stats.concealed += 1;
+            if (slot.gap == 0) return .{ .recover = slot.bytes[0..slot.len] };
+            return .conceal;
+        }
+
         self.head = (self.head + 1) % self.config.capacity;
         self.count -= 1;
         self.stats.played += 1;
@@ -184,10 +205,13 @@ pub const Buffer = struct {
         return .{ .frame = slot.bytes[0..slot.len] };
     }
 
-    /// Ends the current transmission. Anything still queued is played out —
-    /// the last word of a sentence is worth the few milliseconds.
+    /// Ends the current transmission. Anything still queued is played out,
+    /// even under `target_ms` — the last word of a sentence is worth the few
+    /// milliseconds, and nothing else is coming to push the buffer over it.
     pub fn endStream(self: *Buffer) void {
-        self.stream_id = null;
+        if (self.stream_id == null) return;
+        self.ended = true;
+        if (self.count > 0) self.playing = true;
     }
 
     fn dropOldest(self: *Buffer) void {
@@ -200,11 +224,11 @@ pub const Buffer = struct {
         self.head = 0;
         self.count = 0;
         self.playing = false;
-        self.pending_conceal = 0;
+        self.ended = false;
         self.stream_id = stream_id;
         // Not the stats: those count the whole session, and resetting them
-        // per press would hide exactly the pattern worth seeing — a network
-        // that drops audio on every third transmission.
+        // per transmission would hide exactly the pattern worth seeing — a
+        // network that drops audio on every third transmission.
         self.started = false;
     }
 };
@@ -280,19 +304,62 @@ test "an underrun rebuffers instead of stuttering" {
     try testing.expect(!buf.playing);
 }
 
-test "a gap in the sequence asks the decoder to conceal it" {
+test "a gap is concealed one frame per pull, the last one from FEC" {
     var buf = try Buffer.init(testing.allocator, .{ .target_ms = 20, .max_ms = 200 });
     defer buf.deinit(testing.allocator);
 
     buf.push(frameOf(1, 0, 0xDD));
     try testing.expect(buf.pull() == .frame);
 
-    // Frames 1 and 2 never arrived — the server dropped them.
-    buf.push(frameOf(1, 3, 0xDD));
+    // Frames 1, 2 and 3 never arrived — the server dropped them.
+    buf.push(frameOf(1, 4, 0xDD));
 
-    const result = buf.pull();
-    try testing.expect(result == .conceal);
-    try testing.expectEqual(@as(u16, 2), result.conceal);
+    // Three pulls for three missing frames: playback stays on the clock.
+    try testing.expect(buf.pull() == .conceal);
+    try testing.expect(buf.pull() == .conceal);
+
+    // The third is rebuilt from the FEC copy that frame 4 carries…
+    const recovered = buf.pull();
+    try testing.expect(recovered == .recover);
+    try testing.expectEqual(@as(u16, 4), seqOf(recovered.recover));
+
+    // …and frame 4 then plays as itself.
+    const next = buf.pull();
+    try testing.expect(next == .frame);
+    try testing.expectEqual(@as(u16, 4), seqOf(next.frame));
+
+    try testing.expectEqual(@as(u32, 3), buf.stats.concealed);
+}
+
+test "a single missing frame is rebuilt from FEC straight away" {
+    var buf = try Buffer.init(testing.allocator, .{ .target_ms = 20, .max_ms = 200 });
+    defer buf.deinit(testing.allocator);
+
+    buf.push(frameOf(1, 0, 0xD1));
+    try testing.expect(buf.pull() == .frame);
+    buf.push(frameOf(1, 2, 0xD1));
+
+    try testing.expect(buf.pull() == .recover);
+    try testing.expect(buf.pull() == .frame);
+}
+
+test "a gap is filled where it is, after the frames already queued" {
+    var buf = try Buffer.init(testing.allocator, .{ .target_ms = 60, .max_ms = 400 });
+    defer buf.deinit(testing.allocator);
+
+    // Frames 0..2 are queued and playing; 3 is lost; 4 arrives.
+    for (0..3) |i| buf.push(frameOf(1, @intCast(i), 0xD2));
+    buf.push(frameOf(1, 4, 0xD2));
+
+    // The queued frames come first, in order — the hole is not played ahead
+    // of them, which would splice 2 onto 4 and put the gap in the wrong place.
+    for (0..3) |i| {
+        const result = buf.pull();
+        try testing.expect(result == .frame);
+        try testing.expectEqual(@as(u16, @intCast(i)), seqOf(result.frame));
+    }
+    try testing.expect(buf.pull() == .recover);
+    try testing.expectEqual(@as(u16, 4), seqOf(buf.pull().frame));
 }
 
 test "a huge gap resynchronises rather than concealing seconds of audio" {
@@ -304,7 +371,7 @@ test "a huge gap resynchronises rather than concealing seconds of audio" {
 
     buf.push(frameOf(1, 500, 0xEE));
     try testing.expect(buf.pull() == .frame);
-    try testing.expectEqual(@as(u16, 0), buf.pending_conceal);
+    try testing.expectEqual(@as(u32, 0), buf.stats.concealed);
 }
 
 test "a duplicate frame is ignored" {
@@ -328,6 +395,62 @@ test "a new talker does not inherit the previous one's backlog" {
     buf.push(frameOf(2, 0, 0x02));
     try testing.expectEqual(@as(u16, 1), buf.count);
     try testing.expectEqual(@as(u32, 2), buf.stream_id.?);
+}
+
+test "the end of a transmission plays out even under the target" {
+    var buf = try Buffer.init(testing.allocator, .{ .target_ms = 120, .max_ms = 400 });
+    defer buf.deinit(testing.allocator);
+
+    // A short « oui » : 80 ms, under the 120 ms target.
+    for (0..4) |i| buf.push(frameOf(1, @intCast(i), 0x21));
+    try testing.expectEqual(PullResult.silence, buf.pull());
+
+    buf.endStream();
+    for (0..4) |i| {
+        const result = buf.pull();
+        try testing.expect(result == .frame);
+        try testing.expectEqual(@as(u16, @intCast(i)), seqOf(result.frame));
+    }
+
+    // Running dry after the end is the end, not a network problem.
+    try testing.expectEqual(PullResult.silence, buf.pull());
+    try testing.expectEqual(@as(u32, 0), buf.stats.underruns);
+}
+
+test "the last word survives an underrun just before the end" {
+    var buf = try Buffer.init(testing.allocator, .{ .target_ms = 60, .max_ms = 400 });
+    defer buf.deinit(testing.allocator);
+
+    for (0..3) |i| buf.push(frameOf(1, @intCast(i), 0x22));
+    for (0..3) |_| try testing.expect(buf.pull() == .frame);
+    try testing.expectEqual(PullResult.silence, buf.pull()); // underrun
+
+    // Two more frames trickle in — under target — then the talker releases.
+    buf.push(frameOf(1, 3, 0x22));
+    buf.push(frameOf(1, 4, 0x22));
+    buf.endStream();
+
+    try testing.expectEqual(@as(u16, 3), seqOf(buf.pull().frame));
+    try testing.expectEqual(@as(u16, 4), seqOf(buf.pull().frame));
+}
+
+test "a frame arriving after the end announcement still plays" {
+    var buf = try Buffer.init(testing.allocator, .{ .target_ms = 120, .max_ms = 400 });
+    defer buf.deinit(testing.allocator);
+
+    buf.push(frameOf(1, 0, 0x23));
+    buf.endStream();
+    try testing.expect(buf.pull() == .frame);
+
+    // The control event overtook the last frame: same transmission, so it is
+    // the tail of the sentence, not a new talker to wait for.
+    buf.push(frameOf(1, 1, 0x23));
+    try testing.expectEqual(@as(u16, 1), seqOf(buf.pull().frame));
+
+    // And the next transmission starts afresh, with its own target.
+    buf.push(frameOf(2, 0, 0x24));
+    try testing.expect(!buf.ended);
+    try testing.expectEqual(PullResult.silence, buf.pull());
 }
 
 test "capacity is a hard ceiling whatever the millisecond budget says" {

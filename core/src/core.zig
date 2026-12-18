@@ -11,6 +11,7 @@
 pub const frame = @import("frame.zig");
 pub const jitter = @import("jitter.zig");
 pub const codec = @import("codec.zig");
+pub const mixer = @import("mixer.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
